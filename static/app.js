@@ -35,6 +35,7 @@ function applyI18n(root = document) {
 let i18nInfo = null;  // poslední odpověď /api/i18n (jazyky pro Nastavení)
 async function loadI18n(reload = false) {
   i18nInfo = await api('/api/i18n' + (reload ? '?reload=1' : ''));
+  state.i18nGeneration = i18nInfo.generation;  // verze katalogu: pollSync pozná aktualizaci překladu na pozadí
   const c = i18nInfo.catalog;
   Object.assign(I18N, { lang: c.language, locale: c.locale, texts: c.texts });
   try { I18N.plural = new Intl.PluralRules(c.locale); } catch { I18N.plural = new Intl.PluralRules('en'); }
@@ -3723,11 +3724,12 @@ async function pollSync() {
     renderTrashFooter();
   }
   if (st.i18n != null && st.i18n !== state.i18nGeneration) {  // překlad se na pozadí aktualizoval
-    const first = state.i18nGeneration == null;
-    state.i18nGeneration = st.i18n;
-    if (!first) {
-      try { await loadI18n(); countsChanged = true; renderList(); } catch { /* příště */ }
-    }
+    try {
+      await loadI18n();
+      countsChanged = true;
+      renderList();
+      if ($('#settingsDialog').open) renderLanguages();
+    } catch { /* příště */ }
   }
   if (countsChanged) renderSidebar();
   renderUpdateButton(st.update);

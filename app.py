@@ -1367,8 +1367,9 @@ def i18n_get():
         i18n.set_language(database.settings()["language"])
     # jazyk zatím nezvolený a ve složce s jazyky leží překlad → rozhraní hned na začátku nabídne výběr
     choose = not database.settings()["language"] and i18n.has_user_files()
+    generation = langupdate.generation  # před katalogem: aktualizace mezitím → rozhraní si katalog načte znovu
     return jsonify(catalog=i18n.catalog(), languages=i18n.languages(), problems=i18n.problems(),
-                   choose=choose, folder=str(i18n.user_dir()))
+                   choose=choose, folder=str(i18n.user_dir()), generation=generation)
 
 
 def _open_folder(folder):

@@ -192,6 +192,8 @@ class AppInfoTest(AppBase):
         up.assert_called_once_with(columns={"list": 300})
         cat = self.get("/api/i18n?reload=1")
         self.assertIn("catalog", cat)
+        # verze katalogu: rozhraní podle ní pozná, že se překlad mezitím aktualizoval (viz /api/sync/status)
+        self.assertEqual(cat["generation"], app_module.langupdate.generation)
         self.assertIn("classes", self.get("/api/bayes"))
         self.assertIn("classes", self.post("/api/bayes/reset"))
 
