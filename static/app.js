@@ -3733,6 +3733,7 @@ async function pollSync() {
   }
   if (countsChanged) renderSidebar();
   renderUpdateButton(st.update);
+  if (st.db_reset) toast(st.db_reset, true);
   const notices = st.notices || [];
   const newest = notices.length ? notices[notices.length - 1][0] : 0;
   if (lastNoticeId !== null) notices.filter(([id]) => id > lastNoticeId).forEach(([, text]) => toast(text, true));

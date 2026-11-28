@@ -1554,7 +1554,13 @@ def sync_status():
                    folders=database.folder_unread(), trash=database.trash_total(a["id"] for a in store.all()),
                    spam=database.role_count("junk", [a["id"] for a in store.all()], unread=True),
                    errors=syncer.errors, notices=syncer.notices, update=_update_brief(),
-                   i18n=langupdate.generation)
+                   i18n=langupdate.generation, db_reset=_take_db_reset())
+
+
+def _take_db_reset():
+    """Jednorázové hlášení, že se nečitelná databáze odložila a začalo se znovu (viz db.Database)."""
+    backup, database.unreadable_backup = database.unreadable_backup, None
+    return tr("warn.dbUnreadable", file=backup.name) if backup else None
 
 
 def _update_brief():

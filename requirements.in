@@ -4,3 +4,4 @@
 flask
 keyring
 pywebview
+sqlcipher3-wheels

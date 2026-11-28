@@ -1,12 +1,16 @@
-"""Lokální databáze metadat zpráv (SQLite): cache hlaviček a těl, stav synchronizace, odložené zprávy."""
+"""Lokální databáze metadat zpráv (SQLite šifrované SQLCipherem): cache hlaviček a těl, stav synchronizace,
+odložené zprávy. Klíč viz dbkey."""
 
 import json
 import logging
+import os
 import re
-import sqlite3
 import threading
 import time
 
+import sqlcipher3.dbapi2 as sqlite3  # SQLite se šifrováním (AES-256), jinak stejné API jako sqlite3
+
+import dbkey
 from i18n import t as tr
 from store import DATA_DIR
 
@@ -329,7 +333,66 @@ OPEN_RETRY_STEP = 1.0
 _TRANSIENT = ("readonly", "locked", "unable to open", "disk i/o")
 
 
-def _open(path):
+# SQLCipher jinak do konzole hlásí každé neúspěšné zamčení paměti (VirtualLock) – nastavení platí pro celý proces
+sqlite3.connect(":memory:").execute("PRAGMA cipher_log_level = ERROR")
+
+PLAIN_HEADER = b"SQLite format 3\x00"  # začátek nešifrované databáze (šifrovaná začíná náhodnými bajty)
+
+
+def _key_sql(key: bytes) -> str:
+    """Klíč pro PRAGMA key / ATTACH … KEY: přímo 256 bitů, bez pomalého odvozování z hesla."""
+    return f"\"x'{key.hex()}'\""
+
+
+def _is_plain(path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == PLAIN_HEADER
+    except FileNotFoundError:
+        return False
+
+
+def _sidecars(path):
+    return [path.with_name(path.name + s) for s in ("-wal", "-shm", "-journal")]
+
+
+def _encrypt_plain(path, key):
+    """Jednorázově přešifruje dosavadní nešifrovanou databázi. Výsledek vzniká vedle (.enc) a původní soubor
+    nahradí až hotový – při chybě zůstane původní databáze beze změny a zkusí se to příště."""
+    tmp = path.with_name(path.name + ".enc")
+    for p in [tmp] + _sidecars(tmp):
+        p.unlink(missing_ok=True)
+    started = time.monotonic()
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=10)
+    try:
+        conn.execute("PRAGMA journal_mode=DELETE")  # zapíše a odstraní -wal, aby po záměně nezůstal starý
+        conn.execute(f"ATTACH DATABASE ? AS enc KEY {_key_sql(key)}", (str(tmp),))
+        conn.execute("SELECT sqlcipher_export('enc')")
+        conn.execute("DETACH DATABASE enc")
+    finally:
+        conn.close()
+    for p in _sidecars(path):
+        p.unlink(missing_ok=True)
+    os.replace(tmp, path)
+    log.info("Databáze zašifrována (%.1f s)", time.monotonic() - started)
+
+
+def _unreadable(e) -> bool:
+    """Soubor existuje, ale s tímto klíčem nejde přečíst (jiný klíč, nebo poškozený)."""
+    return "file is not a database" in str(e).lower()
+
+
+def _set_aside(path):
+    """Nečitelnou databázi odloží (nesmaže) a vrátí nový název souboru."""
+    aside = path.with_name(f"{path.name}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}")
+    os.replace(path, aside)
+    for p in _sidecars(path):
+        if p.exists():
+            os.replace(p, aside.with_name(aside.name + p.name[len(path.name):]))
+    return aside
+
+
+def _open(path, key):
     """Otevře databázi a založí schéma. Hned po instalaci nové verze drží soubory databáze (-wal, -shm) chvíli
     antivirus nebo končící předchozí instance a SQLite hlásí „attempt to write a readonly database“ nebo
     „database is locked“ – to přejde, proto se to chvíli zkouší znovu."""
@@ -337,27 +400,44 @@ def _open(path):
     while True:
         conn = None
         try:
+            if _is_plain(path):
+                _encrypt_plain(path, key)
             conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None, timeout=10)
+            conn.execute(f"PRAGMA key = {_key_sql(key)}")
+            conn.execute("PRAGMA cipher_memory_security = OFF")  # mazání paměti jen zpomaluje
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()  # špatný klíč se projeví tady
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA)
             conn.execute("INSERT OR IGNORE INTO meta VALUES('schema', ?)", (str(SCHEMA_VERSION),))
             return conn
-        except sqlite3.OperationalError as e:
+        except (sqlite3.DatabaseError, OSError) as e:
             if conn is not None:
-                conn.close()
-            if not any(s in str(e).lower() for s in _TRANSIENT) or time.monotonic() >= deadline:
+                conn.close()  # i před odložením nečitelného souboru – Windows otevřený soubor nepřejmenuje
+            transient = isinstance(e, OSError) or any(s in str(e).lower() for s in _TRANSIENT)
+            if not transient or time.monotonic() >= deadline:
                 raise
             log.warning("Databáze je dočasně nepřístupná (%s), zkouším znovu", e)
             time.sleep(OPEN_RETRY_STEP)
 
 
 class Database:
-    def __init__(self, path=DB_FILE):
+    def __init__(self, path=DB_FILE, key=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = _open(path)
+        key = key or dbkey.get_key()
+        self.unreadable_backup = None  # kam se odložila databáze, kterou nešlo přečíst (hlášení pro UI)
+        try:
+            self._conn = _open(path, key)
+        except sqlite3.DatabaseError as e:
+            if not _unreadable(e):
+                raise
+            # klíč se ztratil (přeinstalace Windows, data z jiného PC): začít znovu – zprávy se stáhnou ze serveru
+            self.unreadable_backup = _set_aside(path)
+            log.warning("Databázi nejde přečíst (%s), odložena jako %s, zakládám novou", e,
+                        self.unreadable_backup.name)
+            self._conn = _open(path, key)
         # migrace: uživatelské složky míří na konkrétní účet (starší složky bez účtu je třeba dokonfigurovat)
         if "subject_exact" not in {r[1] for r in self._conn.execute("PRAGMA table_info(category_rules)")}:
             # migrace: pravidlo kategorie může chtít celý předmět (dřív jen část)

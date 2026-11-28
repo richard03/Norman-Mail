@@ -519,6 +519,7 @@ err.folderNoAccountNamed: "The folder {name} has no target account – set it in
 op.moveToFolder: "Moving to the folder {folder}"
 err.unknownTarget: "Unknown move target."
 err.tooMany: "At most {count} messages can be moved at once."
+warn.dbUnreadable: "The local database could not be read (the encryption key is missing, e.g. after reinstalling Windows). It was set aside as {file} and messages will be downloaded from the server again. Rules, ToDo and contacts kept only on this computer had to start from scratch."
 warn.alreadyInTrash:
   one: "{count} message is already in Deleted (or the account has no trash) – it will be deleted permanently and this cannot be undone."
   other: "{count} messages are already in Deleted (or the account has no trash) – they will be deleted permanently and this cannot be undone."

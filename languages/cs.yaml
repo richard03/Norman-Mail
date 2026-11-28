@@ -539,6 +539,7 @@ err.folderNoAccountNamed: "Složka {name} nemá nastavený cílový účet – n
 op.moveToFolder: "Přesun do složky {folder}"
 err.unknownTarget: "Neznámý cíl přesunu."
 err.tooMany: "Najednou lze přesunout nejvýš {count} zpráv."
+warn.dbUnreadable: "Lokální databázi nešlo přečíst (chybí šifrovací klíč, např. po přeinstalaci Windows). Odložila se jako {file} a zprávy se znovu stáhnou ze serveru. Pravidla, ToDo a kontakty uložené jen v tomto počítači začínají znovu."
 warn.alreadyInTrash:
   one: "{count} zpráva je už ve Smazaných (nebo účet nemá koš) – smaže se definitivně a nepůjde to vrátit."
   few: "{count} zprávy jsou už ve Smazaných (nebo účet nemá koš) – smažou se definitivně a nepůjde to vrátit."
