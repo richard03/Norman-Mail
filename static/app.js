@@ -618,9 +618,7 @@ function renderList() {
         <span class="date">${m.snoozed_until ? `<span title="${esc(t('list.snoozedUntil', { when: fmtSnooze(m.snoozed_until) }))}">⏰</span> ` : ''}${m.flagged ? '★ ' : ''}${fmtDate(m.date)}</span>
       </div>
       <div class="subject">${esc(shownSubject(m.subject))}</div>
-      ${m.resolved ? `<div class="msg-tags">${RESOLVED_TAG()}</div>` : ''}
-      ${multi ? `<div class="acc-label">${esc(accById(m.account_id)?.name || '')}${isSearch && m.folder_label
-        ? ` · <span class="folder-label">${esc(m.folder_label)}</span>` : ''}</div>` : ''}
+      ${msgTags(m, multi, isSearch)}
     </li>`;
   }).join('') + listTail();
 }
@@ -628,6 +626,18 @@ function renderList() {
 /** Smazané: dole počet zpráv a tlačítko Vyprázdnit. */
 /** Tag Vyřešený úkol – stejně v seznamu zpráv i v Kontextu. */
 const RESOLVED_TAG = () => `<span class="tag resolved">${esc(t('tag.resolvedTask'))}</span>`;
+/** Tag účtu zprávy – v seznamu zpráv z více účtů i v Kontextu. */
+const accountTag = accId => `<span class="tag">${esc(accById(accId)?.name || '')}</span>`;
+
+/** Řádek tagů pod předmětem v seznamu zpráv (vypadá stejně jako v Kontextu): účet, ve výsledcích hledání
+ *  složka, kde zpráva je, a Vyřešený úkol. */
+function msgTags(m, multi, isSearch) {
+  const tags = [];
+  if (multi) tags.push(accountTag(m.account_id));
+  if (isSearch && m.folder_label) tags.push(`<span class="tag folder">${esc(m.folder_label)}</span>`);
+  if (m.resolved) tags.push(RESOLVED_TAG());
+  return tags.length ? `<div class="msg-tags">${tags.join('')}</div>` : '';
+}
 
 function renderTrashFooter() {
   const isTrash = state.view.type === 'trash';
@@ -2113,6 +2123,7 @@ function renderContext() {
     if (m.resolved) tags.unshift(RESOLVED_TAG());
     if (m.folder_role !== 'inbox')
       tags.unshift(`<span class="tag folder ${m.folder_role === 'junk' ? 'spam' : ''}">${esc(m.folder_display)}</span>`);
+    if (state.accounts.length > 1) tags.unshift(accountTag(m.account_id));
     const sel = state.ctxSelected.has(keyOf(m)) ? 'selected' : '';
     return `<div class="ctx ${m.seen ? '' : 'unread'} ${m.self ? 'active' : ''} ${sel}" data-i="${i}" draggable="true" title="${esc(shownSubject(m.subject))}">
       <div class="ctx-row1"><span class="ctx-who">${esc(who)}</span>${m.has_attachments ? clipIcon() : ''}<span class="ctx-date">${fmtDate(m.date)}</span></div>
