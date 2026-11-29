@@ -3409,17 +3409,22 @@ function renderSettingsList() {
   const active = (sec, id) => sec === settingsSection
     && (sec === 'folder' ? id === state.editingFolder : sec === 'account' ? id === settingsAccount : true) ? 'active' : '';
   if (settingsGroup === 'folders') {
-    list.innerHTML = SETTINGS_FOLDERS.map(([key, label, icon]) =>
-      `<button type="button" data-section="${key}" class="${active(key)}">${icon || ''}<span class="label">${esc(t(label))}</span></button>`
-    ).join('') + state.userFolders.map(f => {
+    // stejné pořadí a separátory jako v levém panelu
+    const item = ([key, label, icon]) =>
+      `<button type="button" data-section="${key}" class="${active(key)}">${icon || ''}<span class="label">${esc(t(label))}</span></button>`;
+    const byKey = Object.fromEntries(SETTINGS_FOLDERS.map(f => [f[0], f]));
+    const [todo, ...views] = UNIFIED_VIEWS.map(([key]) => item(byKey[key]));
+    const userFolders = state.userFolders.map(f => {
       const acc = accById(f.account_id);
       return `<button type="button" data-section="folder" data-folder-id="${f.id}" title="${esc(f.name)}" class="${active('folder', f.id)}">
         <svg class="folder-ico" viewBox="0 0 24 24" style="color:${acc ? accColor(acc.id) : 'var(--danger)'}"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         <span class="label">${esc(f.name)}</span>${acc ? '' : `<span class="warn-mark" title="${esc(t('folder.setTargetAccount'))}">!</span>`}</button>`;
-    }).join('')
-      // nová složka: formulář složky bez id (bez účtu nejde složku k ničemu připojit)
-      + (state.accounts.length ? `<button type="button" data-section="folder" class="add-folder ${active('folder', null)}">
-        <span class="label">${esc(t('nav.addFolder'))}</span></button>` : '');
+    }).join('');
+    // nová složka: formulář složky bez id (bez účtu nejde složku k ničemu připojit)
+    const addFolder = state.accounts.length ? `<button type="button" data-section="folder" class="add-folder ${active('folder', null)}">
+        <span class="label">${esc(t('nav.addFolder'))}</span></button>` : '';
+    list.innerHTML = todo + NAV_SEP + views.join('') + NAV_SEP + item(byKey.archive) + userFolders + addFolder
+      + NAV_SEP + item(byKey.sent) + NAV_SEP + item(byKey.spam) + item(byKey.trash);
   } else if (settingsGroup === 'accounts') {
     list.innerHTML = state.accounts.map(a =>
       `<button type="button" data-section="account" data-acc-id="${esc(a.id)}" title="${esc(a.email)}" class="${active('account', a.id)}">
