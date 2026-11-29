@@ -220,11 +220,11 @@ function renderSidebar() {
       h += `<div class="nav-item unified ${active ? 'active' : ''}" data-unified="${filter}"
               ${filter === 'todo' ? `title="${esc(t('nav.todoTitle'))}"` : ''}>
               <span class="label">${esc(t(label))}</span>${badge(vu[filter])}</div>`;
+      if (filter === 'todo') h += NAV_SEP;
     }
     // Archiv: archivované zprávy všech účtů; nepřečtené nepočítá
     h += `<div class="nav-item unified archive-item ${state.view.type === 'archive' ? 'active' : ''}" data-archive
             title="${esc(t('nav.archiveTitle'))}">${ARCHIVE_ICON}<span class="label">${esc(t('view.archive'))}</span></div>`;
-    h += NAV_SEP;
     // Odeslané: odeslaná pošta všech účtů
     h += `<div class="nav-item unified sent-item ${state.view.type === 'sent' ? 'active' : ''}" data-sent
             title="${esc(t('nav.sentTitle'))}">${SENT_ICON}<span class="label">${esc(t('view.sent'))}</span></div>`;
@@ -617,7 +617,7 @@ function renderList() {
         ${m.has_attachments ? clipIcon() : ''}
         <span class="date">${m.snoozed_until ? `<span title="${esc(t('list.snoozedUntil', { when: fmtSnooze(m.snoozed_until) }))}">⏰</span> ` : ''}${m.flagged ? '★ ' : ''}${fmtDate(m.date)}</span>
       </div>
-      <div class="subject">${esc(shownSubject(m.subject))}</div>
+      <div class="subject">${m.resolved ? `<span class="tag resolved">${esc(t('tag.resolvedTask'))}</span>` : ''}${esc(shownSubject(m.subject))}</div>
       ${multi ? `<div class="acc-label">${esc(accById(m.account_id)?.name || '')}${isSearch && m.folder_label
         ? ` · <span class="folder-label">${esc(m.folder_label)}</span>` : ''}</div>` : ''}
     </li>`;
@@ -1108,7 +1108,7 @@ function watchFrameMenu(frame) {
 
 // ------------------------------------------------------------------ sloupec Akce
 
-// Tlačítka Akcí podle toho, kde zpráva je. ToDo: bez Třídění a odložení; Důležité tam, kde zpráva důležitá
+// Tlačítka Akcí podle toho, kde zpráva je. ToDo: bez Třídění, odložení a archivace (tu dělá Vyřešeno); Důležité tam, kde zpráva důležitá
 // není; tlačítko kategorie, ve které zpráva už je, se nezobrazí; Spam: jen Není spam a Smazat; Smazané: jen Obnovit;
 // Odeslané: bez Třídění, ToDo, odložení a archivace.
 const ALL_ACTIONS = ['restore', 'replyAll', 'forward', 'todo', 'snoozeDay', 'snoozeWeek', 'archive',
@@ -1121,7 +1121,7 @@ function visibleActions(view) {
   if (type === 'spam') return ['spam', 'delete'];
   if (type === 'sent') return ['replyAll', 'forward', 'delete'];
   if (type === 'archive') return ['restore', 'replyAll', 'forward', 'spam', 'delete'];
-  if (view === 'todo') return ['replyAll', 'forward', 'todo', 'archive', 'delete'];
+  if (view === 'todo') return ['replyAll', 'forward', 'todo', 'delete'];  // archivuje Vyřešeno
   return ALL_ACTIONS.filter(a => a !== 'restore'
     && (a !== 'important' || ['fyi', 'unimportant', 'notifications'].includes(view))
     && (a !== 'unimportant' || view !== 'unimportant')
@@ -1200,28 +1200,39 @@ function inTodo(cur) {
   return !!(cur.data ? cur.data.todo : cur.item?.todo);
 }
 
-/** ToDo ↔ Vyřešeno: zpráva se přesune do pohledu ToDo, nebo se vrátí do pohledu, odkud přišla. */
-async function toggleTodo(cur, btn) {
-  const value = !inTodo(cur);
+/** ToDo: zpráva se přesune do pohledu ToDo. */
+async function addTodo(cur, btn) {
   btn.classList.add('busy');
   try {
-    const res = await api(`/api/accounts/${cur.accountId}/messages/${cur.uid}/todo`,
-      { method: 'POST', body: { folder: cur.folder, value } });
-    cur.todo = value;
-    if (cur.data) cur.data.todo = value;
+    await api(`/api/accounts/${cur.accountId}/messages/${cur.uid}/todo`,
+      { method: 'POST', body: { folder: cur.folder, value: true } });
+    cur.todo = true;
+    if (cur.data) { cur.data.todo = true; cur.data.resolved = false; }
     const item = findListItem(cur);
-    if (item) item.todo = value;
-    const view = value ? 'todo' : (res.view || null);
-    cur.view = view;  // u zprávy ze složky aplikace „todo“, nebo null
-    toast(value ? t('todo.added') : t('todo.resolved', { view: res.label || unifiedTitle(res.view) || '' }));
-    if (leavesUnified(cur, view)) leaveListKeepOpen(cur);
-    else updateActions();
+    if (item) { item.todo = true; item.resolved = false; }
+    cur.view = 'todo';
+    toast(t('todo.added'));
+    if (leavesUnified(cur, 'todo')) leaveListKeepOpen(cur);
+    else { renderList(); updateActions(); }
     pollSync();  // počty v levém sloupci
   } catch (err) {
     toast(err.message, true);
   } finally {
     btn.classList.remove('busy');
   }
+}
+
+/** Vyřešeno: zpráva opustí ToDo, dostane tag Vyřešený úkol a archivuje se. V UI hned, server na pozadí. */
+async function resolveMessage(cur) {
+  removeAndAdvance(cur);
+  toast(t('todo.resolvedArchived'));
+  try {
+    await api(`/api/accounts/${cur.accountId}/messages/${cur.uid}/resolve`, { method: 'POST', body: { folder: cur.folder } });
+  } catch (err) {
+    toast(err.message, true);
+    loadList({ quiet: true });  // vrátit skutečný stav
+  }
+  pollSync();
 }
 
 /** Důležité: zpráva přestane patřit do kategorií (zruší se i pravidla, která jí odpovídají) a je označená
@@ -1279,7 +1290,7 @@ async function doAction(act, btn) {
   if (act === 'unimportant') return categorize(cur, 'unimportant', btn);
   if (act === 'important') return markImportant(cur, btn);
   if (act === 'rule') return openRuleDialog(cur);
-  if (act === 'todo') return toggleTodo(cur, btn);
+  if (act === 'todo') return inTodo(cur) ? resolveMessage(cur) : addTodo(cur, btn);
   if (act === 'snoozeDay' || act === 'snoozeWeek') return snooze(cur, act === 'snoozeDay' ? 1 : 7, btn);
   if (!MOVE_DONE[act]) return;
   let scope;
@@ -1646,6 +1657,7 @@ function confirmDialog({ title = t('confirm.warning'), lines = [], question = ''
 function leavesView(m, target) {
   const v = state.view;
   if (target.type !== 'inbox') return true;                      // Smazané, složka
+  if (v.type === 'unified' && v.filter === 'todo') return true;  // přesunutá zpráva opustí ToDo
   if (target.account_id && target.account_id !== m.account_id) return v.type !== 'unified';
   if (m.folder !== 'INBOX') return true;                         // ze složky / Smazaných do doručené
   if (v.type === 'unified' && CATEGORIES[target.view]) return v.filter !== target.view;
@@ -1696,10 +1708,13 @@ async function moveItems(items, target) {
     if (!scope) return;
   }
   const body = moveBody(items, target, { scope });
+  // ručně přesunutá zpráva už v ToDo není (server značku zruší)
+  const leaveTodo = () => items.forEach(m => { for (const x of [m, listTwin(m)]) if (x) x.todo = false; });
   if (scope === 'custom') {  // vlastní pravidlo: chyby (neplatná adresa…) ukazuje okno pravidla
     const sent = await askCustomCategoryRule({ item: items[0], accountId: items[0].account_id }, target.view,
       async rule => { await api('/api/messages/move', { method: 'POST', body: { ...body, rule } }); return true; });
     if (!sent) return;
+    leaveTodo();
     removeItems(items.filter(m => leavesView(m, target)));
     toast(t('move.result', { action: targetLabel(target), messages: zprav(items.length) }));
   } else {
@@ -1707,6 +1722,7 @@ async function moveItems(items, target) {
     toast(t('move.result', { action: targetLabel(target), messages: zprav(items.length) }));
     try {
       await api('/api/messages/move', { method: 'POST', body });
+      leaveTodo();
     } catch (err) { toast(err.message, true); }
   }
   loadList({ quiet: true, keepLoaded: true });
@@ -1797,7 +1813,7 @@ $('#accounts').addEventListener('drop', e => {
   state.dragItems = null;
   clearDropMarks();
   if (!target || !items?.length) return;
-  const done = target.type === 'todo' ? todoItems(items, true) : moveItems(items, target);
+  const done = target.type === 'todo' ? todoItems(items) : moveItems(items, target);
   if (state.dragFromContext) refreshContextAfter(done);
 });
 
@@ -1860,7 +1876,7 @@ function openMessageMenu(x, y, items, fromList) {
       title: allTodo ? t('action.todoResolvedTitle') : t('action.todoTitle'), run: run('todo') },
     { text: t('actions.snoozeDay'), title: t('actions.snoozeDayTitle'), disabled: !normal || todoView, run: run('snoozeDay') },
     { text: t('actions.snoozeWeek'), title: t('actions.snoozeWeekTitle'), disabled: !normal || todoView, run: run('snoozeWeek') },
-    { text: t('actions.archive'), disabled: !normal, run: run('archive') },
+    { text: t('actions.archive'), disabled: !normal || todoView, run: run('archive') },  // v ToDo archivuje Vyřešeno
     { text: place === 'spam' ? t('action.notSpam') : t('view.spam'), disabled: !['inbox', 'archive', 'spam'].includes(place),
       title: place === 'spam' ? t('action.notSpamTitle') : t('action.spamTitle'), run: run('spam') },
     { separator: true },
@@ -1890,7 +1906,7 @@ async function menuAction(act, items, fromList, place) {
   } else if (act === 'snoozeDay' || act === 'snoozeWeek') {
     await snoozeItems(items, act === 'snoozeDay' ? 1 : 7);
   } else if (act === 'todo') {
-    await todoItems(items, !items.every(m => m.todo));
+    if (items.every(m => m.todo)) await resolveItems(items); else await todoItems(items.filter(m => !m.todo));
   }
   if (!fromList && state.current) loadContext({ keepFilter: true });  // Kontext podle skutečného stavu
 }
@@ -1913,25 +1929,35 @@ async function snoozeItems(items, days) {
   pollSync();  // přečtené – počty v levém sloupci
 }
 
-/** ToDo (value = true) nebo Vyřešeno (false) pro více zpráv; zprávy, které do zobrazeného pohledu
- *  už nepatří, ze seznamu zmizí. */
-async function todoItems(items, value) {
+/** ToDo pro více zpráv; zprávy, které do zobrazeného pohledu už nepatří, ze seznamu zmizí. */
+async function todoItems(items) {
   const res = await Promise.allSettled(items.map(m => api(`/api/accounts/${m.account_id}/messages/${m.uid}/todo`,
-    { method: 'POST', body: { folder: m.folder, value } })));
+    { method: 'POST', body: { folder: m.folder, value: true } })));
   const v = state.view, leaving = [];
   let error = null;
   res.forEach((r, i) => {
     if (r.status === 'rejected') { error = error || r.reason.message; return; }
-    const m = items[i], view = value ? 'todo' : (r.value.view || null);
-    for (const x of [m, listTwin(m)]) if (x) { x.todo = value; x.view = view; }
-    if (v.type === 'unified' && v.filter !== 'all' && (m.folder === 'INBOX' || v.filter === 'todo') && view !== v.filter)
+    const m = items[i];
+    for (const x of [m, listTwin(m)]) if (x) { x.todo = true; x.resolved = false; x.view = 'todo'; }
+    if (v.type === 'unified' && v.filter !== 'all' && m.folder === 'INBOX' && v.filter !== 'todo')
       leaving.push(listTwin(m) || m);
   });
   const done = res.filter(r => r.status === 'fulfilled').length;
-  if (done) toast(t('move.result', { action: value ? t('move.toTodo') : t('move.todoResolved'), messages: zprav(done) }));
+  if (done) toast(t('move.result', { action: t('move.toTodo'), messages: zprav(done) }));
   if (error) toast(error, true);
   if (leaving.length) removeItems(leaving); else renderList();
   pollSync();  // počty v levém sloupci
+}
+
+/** Vyřešeno pro více zpráv: opustí ToDo, dostanou tag Vyřešený úkol a archivují se. V UI hned, server na pozadí. */
+async function resolveItems(items) {
+  removeItems(items.map(m => listTwin(m) || m));
+  toast(t('move.result', { action: t('move.todoResolved'), messages: zprav(items.length) }));
+  const res = await Promise.allSettled(items.map(m => api(`/api/accounts/${m.account_id}/messages/${m.uid}/resolve`,
+    { method: 'POST', body: { folder: m.folder } })));
+  const failed = res.find(r => r.status === 'rejected');
+  if (failed) { toast(failed.reason.message, true); loadList({ quiet: true, keepLoaded: true }); }
+  pollSync();
 }
 
 $('#messages').addEventListener('contextmenu', e => {

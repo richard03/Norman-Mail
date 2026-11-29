@@ -60,6 +60,8 @@ CREATE TABLE IF NOT EXISTS unimportant_rules(
     created REAL, UNIQUE(kind, value));
 CREATE TABLE IF NOT EXISTS todos(
     key TEXT PRIMARY KEY, created REAL);
+CREATE TABLE IF NOT EXISTS resolved(  -- tag „Vyřešený úkol“ (Vyřešeno v ToDo), jen místní
+    key TEXT PRIMARY KEY, created REAL);
 CREATE TABLE IF NOT EXISTS message_marks(
     key TEXT PRIMARY KEY, category TEXT NOT NULL, created REAL);
 CREATE TABLE IF NOT EXISTS bf_auto(
@@ -183,6 +185,8 @@ IS_DIRECT = ("EXISTS (SELECT 1 FROM my_addresses a WHERE a.account_id=m.account_
 # ToDo: zpráva označená k vyřízení je jen v pohledu ToDo. Značka je místní (podle Message-ID, přežije
 # přesun na serveru); po „Vyřešeno“ zpráva zase patří tam, kam ji řadí kategorie a adresa.
 IS_TODO = f"EXISTS (SELECT 1 FROM todos td WHERE td.key={MSG_KEY})"
+# Vyřešený úkol: „Vyřešeno“ zprávu z ToDo archivuje a dá jí tento místní tag (podle Message-ID, přežije přesun).
+IS_RESOLVED = f"EXISTS (SELECT 1 FROM resolved rs WHERE rs.key={MSG_KEY})"
 # Pohled ToDo ukazuje i zprávy označené k vyřízení ve složkách aplikace (zpráva zůstává i ve své složce).
 IN_TODO_FOLDERS = ("(m.folder=? OR m.folder IN (SELECT u.imap_name FROM user_folders u "
                    "WHERE u.account_id=m.account_id))")
@@ -637,10 +641,11 @@ class Database:
             "notification": "category" in r.keys() and r["category"] == "notifications",
             "unimportant": "category" in r.keys() and r["category"] == "unimportant",
             "todo": "todo" in r.keys() and bool(r["todo"]),
+            "resolved": "resolved" in r.keys() and bool(r["resolved"]),
             "view": _inbox_view(r),
         }
 
-    _CATS = f"{CATEGORY} AS category, {IS_TODO} AS todo, {IS_DIRECT} AS direct"
+    _CATS = f"{CATEGORY} AS category, {IS_TODO} AS todo, {IS_RESOLVED} AS resolved, {IS_DIRECT} AS direct"
     _SELECT = f"""SELECT m.*, s.until AS snoozed_until, {_CATS} FROM messages m
                  LEFT JOIN snoozes s ON s.account_id=m.account_id AND s.folder=m.folder AND s.uid=m.uid"""
 
@@ -818,11 +823,19 @@ class Database:
         return out
 
     def set_todo(self, rec, value: bool):
-        """Označí zprávu k vyřízení (pohled ToDo), nebo značku zruší (Vyřešeno)."""
+        """Označí zprávu k vyřízení (pohled ToDo; zruší tag Vyřešený úkol), nebo značku zruší."""
         if value:
             self._q("INSERT OR REPLACE INTO todos VALUES(?, ?)", (message_key(rec), time.time()))
+            self._q("DELETE FROM resolved WHERE key=?", (message_key(rec),))
         else:
             self._q("DELETE FROM todos WHERE key=?", (message_key(rec),))
+
+    def set_resolved(self, rec, value: bool):
+        """Tag „Vyřešený úkol“ (zpráva vyřešená v ToDo a archivovaná)."""
+        if value:
+            self._q("INSERT OR REPLACE INTO resolved VALUES(?, ?)", (message_key(rec), time.time()))
+        else:
+            self._q("DELETE FROM resolved WHERE key=?", (message_key(rec),))
 
     def todo_keys(self) -> set:
         """Klíče zpráv v ToDo (Message-ID, u zpráv bez něj otisk – viz message_key)."""

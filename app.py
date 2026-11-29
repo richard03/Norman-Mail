@@ -648,10 +648,34 @@ def message_delete(acc_id, uid):
 @app.post("/api/accounts/<acc_id>/messages/<int:uid>/archive")
 def message_archive(acc_id, uid):
     acc = account_or_404(acc_id)
-    folder = folder_arg(request.get_json(force=True))
+    _archive(acc, folder_arg(request.get_json(force=True)), uid)
+    return jsonify(ok=True)
+
+
+def _archive(acc, folder, uid):
+    """Archivace: v databázi hned, na serveru na pozadí."""
     syncer.enqueue(acc, folder, uid, tr("op.archive"), lambda M: mail.archive_message(M, folder, uid), remove=True)
-    database.remove_message(acc_id, folder, uid)
+    database.remove_message(acc["id"], folder, uid)
     database.bump()
+
+
+def _todo_message(acc_id, folder, uid):
+    """Zpráva, která může být v ToDo (doručená pošta nebo složka aplikace), jinak chyba."""
+    rec = database.message(acc_id, folder, uid)
+    if rec is None or (folder != "INBOX" and folder not in database.user_folder_names(acc_id)):
+        raise ValidationError(tr("err.todoInboxOnly"))
+    return rec
+
+
+@app.post("/api/accounts/<acc_id>/messages/<int:uid>/resolve")
+def message_resolve(acc_id, uid):
+    """Vyřešeno: zpráva opustí ToDo, dostane tag „Vyřešený úkol“ (místní, podle Message-ID) a archivuje se."""
+    acc = account_or_404(acc_id)
+    folder = folder_arg(request.get_json(force=True))
+    rec = _todo_message(acc_id, folder, uid)
+    database.set_todo(rec, False)
+    database.set_resolved(rec, True)
+    _archive(acc, folder, uid)
     return jsonify(ok=True)
 
 
@@ -664,9 +688,7 @@ def message_todo(acc_id, uid):
     account_or_404(acc_id)
     data = request.get_json(force=True) or {}
     folder = folder_arg(data)
-    rec = database.message(acc_id, folder, uid)
-    if rec is None or (folder != "INBOX" and folder not in database.user_folder_names(acc_id)):
-        raise ValidationError(tr("err.todoInboxOnly"))
+    rec = _todo_message(acc_id, folder, uid)
     value = bool(data.get("value", True))
     database.set_todo(rec, value)
     database.bump()
@@ -1180,6 +1202,8 @@ def messages_move():
     # 2) zprávy v doručené poště jsou ručně umístěné – pravidla ani filtr je už nepřesunou
     learn = {}  # (účet, složka, uid) -> třída filtru, kterou se zpráva naučí
     for i in items:
+        if i["rec"] and i["rec"]["todo"]:  # ručně přesunutá zpráva z ToDo (přetažením) už v ToDo není
+            database.set_todo(i["rec"], False)
         cls = None
         if target["type"] == "inbox" and i["rec"]:
             mark = view if view in db.MARKS else database.natural_view(i["rec"], i["dst"][0])

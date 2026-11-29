@@ -349,6 +349,22 @@ class MessagesTest(AppBase):
         self.assertEqual(self.M.uids("INBOX"), [])
         self.assertEqual(len(self.M.uids("Archiv")), 2)
 
+    def test_resolve_archives_and_tags(self):
+        rec = self.d.message("a", "INBOX", self.u1)
+        archived = len(self.M.uids("Archiv"))
+        self.post(f"/api/accounts/a/messages/{self.u1}/todo", {"folder": "INBOX"})
+        self.assertTrue(self.d.message("a", "INBOX", self.u1)["todo"])
+        self.post(f"/api/accounts/a/messages/{self.u1}/resolve", {"folder": "INBOX"})
+        self.assertEqual(self.d.todo_keys(), set())
+        self.assertEqual([k for (k,) in self.d._q("SELECT key FROM resolved")], [db.message_key(rec)])
+        self.assertIsNone(self.d.message("a", "INBOX", self.u1))
+        self.assertEqual(self.M.uids("INBOX"), [self.u2])
+        self.assertEqual(len(self.M.uids("Archiv")), archived + 1)
+        self.post("/api/accounts/a/messages/1/resolve", {"folder": "Sent"}, status=400)
+        # opětovné přidání do ToDo tag Vyřešený úkol zruší
+        self.d.set_todo(rec, True)
+        self.assertEqual(self.d._q("SELECT key FROM resolved"), [])
+
     def test_todo_and_snooze(self):
         res = self.post(f"/api/accounts/a/messages/{self.u1}/todo", {"folder": "INBOX"})
         self.assertEqual(res["view"], "todo")
@@ -608,6 +624,13 @@ class UserFoldersTest(AppBase):
         self.post("/api/messages/move", {"target": {"type": "inbox", "account_id": "b"}, "items": back,
                                          "scope": "release"})
         self.assertEqual(len(self.N.uids("INBOX")), 2)
+
+    def test_move_from_todo_leaves_todo(self):
+        f = self.create()
+        self.d.set_todo(self.d.message("a", "INBOX", self.u1), True)
+        items = [{"account_id": "a", "folder": "INBOX", "uid": self.u1}]
+        self.post("/api/messages/move", {"target": {"type": "ufolder", "id": f["id"]}, "items": items})
+        self.assertEqual(self.d.todo_keys(), set())
 
     def test_move_to_spam_and_trash(self):
         items = [{"account_id": "a", "folder": "INBOX", "uid": self.u1}]
