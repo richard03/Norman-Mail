@@ -33,7 +33,7 @@ MANIFEST = "latest.json"
 PUBLIC_KEY = bytes.fromhex("9ba184047f594af0421e1afa9f9fcb0e60dbc3de37d09e865d2834ea6c696c49")
 DOWNLOAD_PAGE = f"https://github.com/{REPO}/releases/latest"
 
-FIRST_CHECK = 60          # s po startu
+FIRST_CHECK = 3           # s po startu (hned, jen ať se nejdřív otevře okno)
 INTERVAL = 24 * 3600      # jak často kontrolovat
 TIMEOUT = 30
 MAX_MANIFEST = 64 * 1024
