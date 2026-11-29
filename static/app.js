@@ -1222,8 +1222,10 @@ async function addTodo(cur, btn) {
   }
 }
 
-/** Vyřešeno: zpráva opustí ToDo, dostane tag Vyřešený úkol a archivuje se. V UI hned, server na pozadí. */
-async function resolveMessage(cur) {
+/** Vyřešeno: zpráva opustí ToDo, dostane tag Vyřešený úkol a archivuje se. V UI hned, server na pozadí.
+ *  Zpráva ze složky aplikace se nearchivuje – zůstane ve své složce. */
+async function resolveMessage(cur, btn) {
+  if (cur.folder !== 'INBOX') return resolveInFolder(cur, btn);
   removeAndAdvance(cur);
   toast(t('todo.resolvedArchived'));
   try {
@@ -1233,6 +1235,29 @@ async function resolveMessage(cur) {
     loadList({ quiet: true });  // vrátit skutečný stav
   }
   pollSync();
+}
+
+/** Vyřešeno u zprávy ze složky aplikace: opustí ToDo (ze seznamu ToDo zmizí, ale zůstane otevřená)
+ *  a dostane tag Vyřešený úkol; ve své složce zůstává. */
+async function resolveInFolder(cur, btn) {
+  btn?.classList.add('busy');
+  try {
+    const res = await api(`/api/accounts/${cur.accountId}/messages/${cur.uid}/resolve`,
+      { method: 'POST', body: { folder: cur.folder } });
+    cur.todo = false;
+    cur.view = null;
+    if (cur.data) { cur.data.todo = false; cur.data.resolved = true; }
+    const item = findListItem(cur);
+    if (item) { item.todo = false; item.resolved = true; }
+    toast(t('todo.resolvedInFolder', { folder: res.label || '' }));
+    if (leavesUnified(cur, null)) leaveListKeepOpen(cur);
+    else { renderList(); updateActions(); }
+    pollSync();  // počty v levém sloupci
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn?.classList.remove('busy');
+  }
 }
 
 /** Důležité: zpráva přestane patřit do kategorií (zruší se i pravidla, která jí odpovídají) a je označená
@@ -1290,7 +1315,7 @@ async function doAction(act, btn) {
   if (act === 'unimportant') return categorize(cur, 'unimportant', btn);
   if (act === 'important') return markImportant(cur, btn);
   if (act === 'rule') return openRuleDialog(cur);
-  if (act === 'todo') return inTodo(cur) ? resolveMessage(cur) : addTodo(cur, btn);
+  if (act === 'todo') return inTodo(cur) ? resolveMessage(cur, btn) : addTodo(cur, btn);
   if (act === 'snoozeDay' || act === 'snoozeWeek') return snooze(cur, act === 'snoozeDay' ? 1 : 7, btn);
   if (!MOVE_DONE[act]) return;
   let scope;
@@ -1949,9 +1974,14 @@ async function todoItems(items) {
   pollSync();  // počty v levém sloupci
 }
 
-/** Vyřešeno pro více zpráv: opustí ToDo, dostanou tag Vyřešený úkol a archivují se. V UI hned, server na pozadí. */
+/** Vyřešeno pro více zpráv: opustí ToDo, dostanou tag Vyřešený úkol a archivují se (zprávy ze složek aplikace
+ *  ve svých složkách zůstanou). V UI hned, server na pozadí. */
 async function resolveItems(items) {
-  removeItems(items.map(m => listTwin(m) || m));
+  const v = state.view, todoView = v.type === 'unified' && v.filter === 'todo';
+  for (const m of items.filter(m => m.folder !== 'INBOX'))
+    for (const x of [m, listTwin(m)]) if (x) { x.todo = false; x.resolved = true; x.view = null; }
+  const leaving = items.filter(m => m.folder === 'INBOX' || todoView);
+  if (leaving.length) removeItems(leaving.map(m => listTwin(m) || m)); else renderList();
   toast(t('move.result', { action: t('move.todoResolved'), messages: zprav(items.length) }));
   const res = await Promise.allSettled(items.map(m => api(`/api/accounts/${m.account_id}/messages/${m.uid}/resolve`,
     { method: 'POST', body: { folder: m.folder } })));

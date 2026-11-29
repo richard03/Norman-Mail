@@ -631,6 +631,15 @@ class UserFoldersTest(AppBase):
         items = [{"account_id": "a", "folder": "INBOX", "uid": self.u1}]
         self.post("/api/messages/move", {"target": {"type": "ufolder", "id": f["id"]}, "items": items})
         self.assertEqual(self.d.todo_keys(), set())
+        # Vyřešeno u zprávy ze složky aplikace: opustí ToDo, ale nearchivuje se
+        uid = self.get(f"/api/user-folders/{f['id']}/messages")["messages"][0]["uid"]
+        rec = self.d.message("a", "Faktury", uid)
+        self.d.set_todo(rec, True)
+        res = self.post(f"/api/accounts/a/messages/{uid}/resolve", {"folder": "Faktury"})
+        self.assertEqual((res["archived"], res["label"]), (False, "Faktury"))
+        self.assertEqual(self.d.todo_keys(), set())
+        self.assertTrue(self.d.message("a", "Faktury", uid)["resolved"])
+        self.assertEqual(self.M.uids("Faktury"), [uid])
 
     def test_move_to_spam_and_trash(self):
         items = [{"account_id": "a", "folder": "INBOX", "uid": self.u1}]

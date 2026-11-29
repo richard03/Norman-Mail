@@ -669,14 +669,18 @@ def _todo_message(acc_id, folder, uid):
 
 @app.post("/api/accounts/<acc_id>/messages/<int:uid>/resolve")
 def message_resolve(acc_id, uid):
-    """Vyřešeno: zpráva opustí ToDo, dostane tag „Vyřešený úkol“ (místní, podle Message-ID) a archivuje se."""
+    """Vyřešeno: zpráva opustí ToDo a dostane tag „Vyřešený úkol“ (místní, podle Message-ID). Zpráva z doručené
+    pošty se archivuje, zpráva ze složky aplikace v ní zůstane. Vrací archived a u složky její název (label)."""
     acc = account_or_404(acc_id)
     folder = folder_arg(request.get_json(force=True))
     rec = _todo_message(acc_id, folder, uid)
     database.set_todo(rec, False)
     database.set_resolved(rec, True)
+    if folder != "INBOX":
+        database.bump()
+        return jsonify(ok=True, archived=False, label=database.folder_label(acc_id, folder))
     _archive(acc, folder, uid)
-    return jsonify(ok=True)
+    return jsonify(ok=True, archived=True, label=None)
 
 
 @app.post("/api/accounts/<acc_id>/messages/<int:uid>/todo")
