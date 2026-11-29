@@ -184,7 +184,7 @@ CATEGORY_FILTERS = {"notifications": IS_NOTIFICATION, "unimportant": IS_UNIMPORT
 IS_DIRECT = ("EXISTS (SELECT 1 FROM my_addresses a WHERE a.account_id=m.account_id "
              "AND instr(m.to_addrs, ',' || a.email || ',') > 0)")
 # ToDo: zpráva označená k vyřízení je jen v pohledu ToDo. Značka je místní (podle Message-ID, přežije
-# přesun na serveru); po „Vyřešeno“ zpráva zase patří tam, kam ji řadí kategorie a adresa.
+# přesun na serveru); zruší ji „Vyřešeno“ nebo ruční přesun zprávy jinam.
 IS_TODO = f"EXISTS (SELECT 1 FROM todos td WHERE td.key={MSG_KEY})"
 # Vyřešený úkol: „Vyřešeno“ zprávu z ToDo archivuje a dá jí tento místní tag (podle Message-ID, přežije přesun).
 IS_RESOLVED = f"EXISTS (SELECT 1 FROM resolved rs WHERE rs.key={MSG_KEY})"

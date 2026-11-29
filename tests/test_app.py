@@ -366,9 +366,8 @@ class MessagesTest(AppBase):
         self.assertEqual(self.d._q("SELECT key FROM resolved"), [])
 
     def test_todo_and_snooze(self):
-        res = self.post(f"/api/accounts/a/messages/{self.u1}/todo", {"folder": "INBOX"})
-        self.assertEqual(res["view"], "todo")
-        self.post(f"/api/accounts/a/messages/{self.u1}/todo", {"folder": "INBOX", "value": False})
+        self.post(f"/api/accounts/a/messages/{self.u1}/todo", {"folder": "INBOX"})
+        self.assertEqual(self.d.message("a", "INBOX", self.u1)["view"], "todo")
         self.post(f"/api/accounts/a/messages/1/todo", {"folder": "Sent"}, status=400)
         until = time.time() + 3600
         self.post(f"/api/accounts/a/messages/{self.u1}/snooze", {"folder": "INBOX", "until": until})

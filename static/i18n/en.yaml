@@ -10,7 +10,6 @@ meta:
   name: English
   locale: en-GB
 
-settings.app.title: About
 settings.language.label: Language
 language.chooseTitle: Choose a language
 language.chooseOk: Continue

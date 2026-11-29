@@ -685,19 +685,14 @@ def message_resolve(acc_id, uid):
 
 @app.post("/api/accounts/<acc_id>/messages/<int:uid>/todo")
 def message_todo(acc_id, uid):
-    """ToDo: {value: true} přesune zprávu doručené pošty do pohledu ToDo, {value: false} (Vyřešeno) ji vrátí
-    do pohledu, kam patří. Zpráva ve složce aplikace v ní zůstane a navíc se ukáže v ToDo.
-    Jen místní značka, na serveru se nic nemění. Vrací pohled, kam zpráva teď patří (u složky aplikace
-    „todo“, nebo None)."""
+    """ToDo: přesune zprávu doručené pošty do pohledu ToDo; zpráva ve složce aplikace v ní zůstane a navíc
+    se ukáže v ToDo. Jen místní značka, na serveru se nic nemění. Z ToDo zprávu odebere Vyřešeno (/resolve)
+    nebo přesun jinam."""
     account_or_404(acc_id)
-    data = request.get_json(force=True) or {}
-    folder = folder_arg(data)
-    rec = _todo_message(acc_id, folder, uid)
-    value = bool(data.get("value", True))
-    database.set_todo(rec, value)
+    folder = folder_arg(request.get_json(force=True) or {})
+    database.set_todo(_todo_message(acc_id, folder, uid), True)
     database.bump()
-    view = database.view_of(acc_id, folder, uid) if folder == "INBOX" else ("todo" if value else None)
-    return jsonify(ok=True, view=view, label=None if folder == "INBOX" else database.folder_label(acc_id, folder))
+    return jsonify(ok=True)
 
 
 @app.post("/api/accounts/<acc_id>/messages/<int:uid>/snooze")

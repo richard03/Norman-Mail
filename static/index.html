@@ -242,88 +242,6 @@
   </form>
 </dialog>
 
-<!-- Formulář účtu: jen úschovna, zobrazuje se v Nastavení → Účty -->
-<dialog id="accountDialog">
-  <form id="accountForm" method="dialog">
-    <h2 id="accountTitle" data-i18n="account.addTitle"></h2>
-    <label><span data-i18n="account.provider"></span>
-      <select name="preset" id="presetSelect">
-        <option value="" data-i18n="account.customSettings"></option>
-        <option value="gmail">Gmail</option>
-        <option value="seznam">Seznam.cz / Email.cz</option>
-        <option value="centrum">Centrum.cz</option>
-        <option value="icloud">iCloud</option>
-        <option value="yahoo">Yahoo</option>
-        <option value="outlook">Outlook / Office 365</option>
-      </select>
-    </label>
-    <p id="presetNote" class="note"></p>
-    <!-- Nový účet Gmail: dvě rovnocenné cesty – přes Google, nebo heslem aplikace -->
-    <div id="gmailTabs" class="gmail-tabs" role="tablist" hidden>
-      <button type="button" role="tab" data-gmail-tab="google" data-i18n="account.tabGoogle"></button>
-      <button type="button" role="tab" data-gmail-tab="password" data-i18n="account.tabAppPassword"></button>
-    </div>
-    <div id="appPasswordHelp" class="app-password-help" hidden>
-      <ol>
-        <li data-i18n="account.appPasswordStep1"></li>
-        <li><span data-i18n="account.appPasswordStep2"></span>
-          <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a> <span data-i18n="account.appPasswordStep2b"></span></li>
-        <li data-i18n="account.appPasswordStep3"></li>
-      </ol>
-      <p class="note small" data-i18n="account.appPasswordNote"></p>
-    </div>
-    <div id="googleBox" class="google-box" hidden>
-      <div class="google-row">
-        <button type="button" id="googleLoginBtn" class="btn google">
-          <svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.6 13.3l7.9 6.2C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 7l7.3 5.7c4.3-4 7-9.9 7-17.2z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.2C1 16.5 0 20.1 0 24s1 7.5 2.6 10.8l7.9-6.2z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.3-5.7c-2 1.4-4.7 2.3-8.6 2.3-6.3 0-11.6-4.1-13.5-9.9l-7.9 6.2C6.6 42.6 14.6 48 24 48z"/></svg>
-          <span id="googleBtnText" data-i18n="account.googleSignIn"></span>
-        </button>
-        <span id="googleHint" class="muted small" data-i18n="account.googleHint"></span>
-      </div>
-      <div id="googleConfig" class="google-config" hidden>
-        <p class="note" data-i18n="account.googleClientNote"></p>
-        <label>Client ID<input id="gClientId" autocomplete="off" data-i18n-placeholder="account.googleClientIdPlaceholder"></label>
-        <label>Client Secret<input id="gClientSecret" type="password" autocomplete="off"></label>
-        <div><button type="button" id="gSaveConfig" class="btn" data-i18n="account.googleSaveAndSignIn"></button></div>
-      </div>
-      <p id="googlePrivacy" class="note small"><span data-i18n="account.googlePrivacy"></span>
-        <a href="https://richard03.github.io/Norman-Mail/privacy.html" target="_blank" rel="noopener" data-i18n="site.privacy"></a></p>
-      <p id="googleStatus" class="note"></p>
-    </div>
-    <p id="googleNameNote" class="note small" data-i18n="account.googleNameNote" hidden></p>
-    <div class="grid2">
-      <label class="pw-field"><span data-i18n="account.email"></span><input name="email" type="email" required autocomplete="off"></label>
-      <label><span data-i18n="account.name"></span><input name="name" data-i18n-placeholder="account.namePlaceholder"></label>
-      <label><span data-i18n="account.displayName"></span><input name="display_name"></label>
-      <label class="pw-field"><span data-i18n="account.username"></span><input name="username" data-i18n-placeholder="account.usernamePlaceholder" autocomplete="off"></label>
-    </div>
-    <label id="passwordLabel"><span data-i18n="account.password"></span> <span id="pwHint" class="muted"></span><input name="password" type="password" autocomplete="new-password"></label>
-    <fieldset>
-      <legend data-i18n="account.incoming"></legend>
-      <div class="grid3">
-        <label><span data-i18n="account.server"></span><input name="imap_host" required></label>
-        <label><span data-i18n="account.port"></span><input name="imap_port" type="number" required value="993"></label>
-        <label><span data-i18n="account.security"></span><select name="imap_security"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
-      </div>
-    </fieldset>
-    <fieldset>
-      <legend data-i18n="account.outgoing"></legend>
-      <div class="grid3">
-        <label><span data-i18n="account.server"></span><input name="smtp_host" required></label>
-        <label><span data-i18n="account.port"></span><input name="smtp_port" type="number" required value="465"></label>
-        <label><span data-i18n="account.security"></span><select name="smtp_security"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
-      </div>
-    </fieldset>
-    <p id="accountError" class="error"></p>
-    <div class="dialog-actions">
-      <button type="button" id="deleteAccountBtn" class="btn danger" data-i18n="account.delete"></button>
-      <span class="spacer"></span>
-      <button type="button" class="btn" id="accountCancel" data-close data-i18n="common.cancel"></button>
-      <button type="submit" id="saveAccountBtn" class="btn primary" data-i18n="common.save"></button>
-    </div>
-  </form>
-</dialog>
-
 <!-- Nastavení: skupiny | položky skupiny (složky / účty) | nastavení | pravidla -->
 <dialog id="settingsDialog" class="settings">
   <div class="settings-head">
@@ -346,7 +264,85 @@
         <h3 id="settingsInfoTitle"></h3>
         <p id="settingsInfoText" class="note"></p>
       </div>
-      <div data-panel="account" id="settingsAccountHost"></div>
+      <div data-panel="account" id="settingsAccountHost">
+      <form id="accountForm">
+        <h2 id="accountTitle" data-i18n="account.addTitle"></h2>
+        <label><span data-i18n="account.provider"></span>
+          <select name="preset" id="presetSelect">
+            <option value="" data-i18n="account.customSettings"></option>
+            <option value="gmail">Gmail</option>
+            <option value="seznam">Seznam.cz / Email.cz</option>
+            <option value="centrum">Centrum.cz</option>
+            <option value="icloud">iCloud</option>
+            <option value="yahoo">Yahoo</option>
+            <option value="outlook">Outlook / Office 365</option>
+          </select>
+        </label>
+        <p id="presetNote" class="note"></p>
+        <!-- Nový účet Gmail: dvě rovnocenné cesty – přes Google, nebo heslem aplikace -->
+        <div id="gmailTabs" class="gmail-tabs" role="tablist" hidden>
+          <button type="button" role="tab" data-gmail-tab="google" data-i18n="account.tabGoogle"></button>
+          <button type="button" role="tab" data-gmail-tab="password" data-i18n="account.tabAppPassword"></button>
+        </div>
+        <div id="appPasswordHelp" class="app-password-help" hidden>
+          <ol>
+            <li data-i18n="account.appPasswordStep1"></li>
+            <li><span data-i18n="account.appPasswordStep2"></span>
+              <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a> <span data-i18n="account.appPasswordStep2b"></span></li>
+            <li data-i18n="account.appPasswordStep3"></li>
+          </ol>
+          <p class="note small" data-i18n="account.appPasswordNote"></p>
+        </div>
+        <div id="googleBox" class="google-box" hidden>
+          <div class="google-row">
+            <button type="button" id="googleLoginBtn" class="btn google">
+              <svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.6 13.3l7.9 6.2C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 7l7.3 5.7c4.3-4 7-9.9 7-17.2z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.2C1 16.5 0 20.1 0 24s1 7.5 2.6 10.8l7.9-6.2z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.3-5.7c-2 1.4-4.7 2.3-8.6 2.3-6.3 0-11.6-4.1-13.5-9.9l-7.9 6.2C6.6 42.6 14.6 48 24 48z"/></svg>
+              <span id="googleBtnText" data-i18n="account.googleSignIn"></span>
+            </button>
+            <span id="googleHint" class="muted small" data-i18n="account.googleHint"></span>
+          </div>
+          <div id="googleConfig" class="google-config" hidden>
+            <p class="note" data-i18n="account.googleClientNote"></p>
+            <label>Client ID<input id="gClientId" autocomplete="off" data-i18n-placeholder="account.googleClientIdPlaceholder"></label>
+            <label>Client Secret<input id="gClientSecret" type="password" autocomplete="off"></label>
+            <div><button type="button" id="gSaveConfig" class="btn" data-i18n="account.googleSaveAndSignIn"></button></div>
+          </div>
+          <p id="googlePrivacy" class="note small"><span data-i18n="account.googlePrivacy"></span>
+            <a href="https://richard03.github.io/Norman-Mail/privacy.html" target="_blank" rel="noopener" data-i18n="site.privacy"></a></p>
+          <p id="googleStatus" class="note"></p>
+        </div>
+        <p id="googleNameNote" class="note small" data-i18n="account.googleNameNote" hidden></p>
+        <div class="grid2">
+          <label class="pw-field"><span data-i18n="account.email"></span><input name="email" type="email" required autocomplete="off"></label>
+          <label><span data-i18n="account.name"></span><input name="name" data-i18n-placeholder="account.namePlaceholder"></label>
+          <label><span data-i18n="account.displayName"></span><input name="display_name"></label>
+          <label class="pw-field"><span data-i18n="account.username"></span><input name="username" data-i18n-placeholder="account.usernamePlaceholder" autocomplete="off"></label>
+        </div>
+        <label id="passwordLabel"><span data-i18n="account.password"></span> <span id="pwHint" class="muted"></span><input name="password" type="password" autocomplete="new-password"></label>
+        <fieldset>
+          <legend data-i18n="account.incoming"></legend>
+          <div class="grid3">
+            <label><span data-i18n="account.server"></span><input name="imap_host" required></label>
+            <label><span data-i18n="account.port"></span><input name="imap_port" type="number" required value="993"></label>
+            <label><span data-i18n="account.security"></span><select name="imap_security"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="account.outgoing"></legend>
+          <div class="grid3">
+            <label><span data-i18n="account.server"></span><input name="smtp_host" required></label>
+            <label><span data-i18n="account.port"></span><input name="smtp_port" type="number" required value="465"></label>
+            <label><span data-i18n="account.security"></span><select name="smtp_security"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
+          </div>
+        </fieldset>
+        <p id="accountError" class="error"></p>
+        <div class="dialog-actions">
+          <button type="button" id="deleteAccountBtn" class="btn danger" data-i18n="account.delete"></button>
+          <span class="spacer"></span>
+          <button type="submit" id="saveAccountBtn" class="btn primary" data-i18n="common.save"></button>
+        </div>
+      </form>
+      </div>
       <div data-panel="unimportant">
         <h3 data-i18n="view.unimportantLabel"></h3>
         <p class="note" data-i18n="settings.unimportant.intro"></p>

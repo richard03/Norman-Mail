@@ -646,7 +646,6 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 /* formulář účtu přenesený do Nastavení → Účty */
 .settings-main #accountForm { padding: 0; }
 .settings-main #accountForm h2 { font-size: 15px; }
-.settings-main #accountForm #accountCancel { display: none; }
 #messageHead .why-btn { position: absolute; top: 0; right: 0; display: flex; align-items: center; padding: 5px; }
 .why-btn svg {
   width: 18px; height: 18px; fill: none; stroke: currentColor;

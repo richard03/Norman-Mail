@@ -624,7 +624,6 @@ function renderList() {
   }).join('') + listTail();
 }
 
-/** Smazané: dole počet zpráv a tlačítko Vyprázdnit. */
 /** Tag Vyřešený úkol – stejně v seznamu zpráv i v Kontextu. */
 const RESOLVED_TAG = () => `<span class="tag resolved">${esc(t('tag.resolvedTask'))}</span>`;
 /** Velikost příloh v MB: do 0,9 MB včetně na desetiny nahoru (0,1 MB…0,9 MB), větší na celé (1 MB, 40 MB). */
@@ -652,6 +651,7 @@ function msgTags(m, multi, isSearch) {
   return tags.length ? `<div class="msg-tags">${tags.join('')}</div>` : '';
 }
 
+/** Smazané: dole počet zpráv a tlačítko Vyprázdnit. */
 function renderTrashFooter() {
   const isTrash = state.view.type === 'trash';
   $('#listFooter').hidden = !isTrash;
@@ -2715,19 +2715,17 @@ function openAccountSettings(id) {
   id = id || null;
   if (id && !accById(id)) return showSettingsSection('none', 'accounts');
   settingsAccount = id;
-  $('#settingsAccountHost').appendChild($('#accountForm'));
   fillAccountForm(id);
   showSettingsSection('account');
 }
 
-const accountInSettings = () => $('#settingsAccountHost').contains($('#accountForm'));
 function leaveAccountSettings() {
-  if (accountInSettings()) stopGooglePolling();
+  stopGooglePolling();
 }
 
-/** Po uložení / smazání / přihlášení přes Google: okno zavřít, v Nastavení aktualizovat seznam účtů. */
+/** Po uložení / smazání / přihlášení přes Google: v Nastavení ukázat uložený účet (po smazání seznam účtů). */
 function accountDone(deleted = false) {
-  if (accountInSettings() && $('#settingsDialog').open) {
+  if ($('#settingsDialog').open) {
     if (deleted) showSettingsSection('none', 'accounts');
     else openAccountSettings(state.editingId);
   }

@@ -4,7 +4,6 @@ meta:
   name: Čeština
   locale: cs-CZ
 
-settings.app.title: O aplikaci
 settings.language.label: Jazyk
 language.chooseTitle: Vyberte jazyk
 language.chooseOk: Pokračovat

@@ -882,17 +882,20 @@ def _pairs(v) -> dict:
     return {k.lower(): val for k, val in zip(v[::2], v[1::2]) if isinstance(k, bytes)}
 
 
-def attachment_bytes(bs) -> int:
+MAX_MIME_DEPTH = 50  # hlubší vnoření (podvržená zpráva) se nepočítá – rekurze by jinak mohla přetéct
+
+
+def attachment_bytes(bs, depth=0) -> int:
     """Velikost příloh (po dekódování, v bajtech) podle BODYSTRUCTURE části. Příloha = část s dispozicí
     attachment, přeposlaná zpráva, nebo pojmenovaný soubor kromě obrázku vloženého do HTML (Content-ID)."""
-    if not isinstance(bs, list) or not bs:
+    if not isinstance(bs, list) or not bs or depth > MAX_MIME_DEPTH:
         return 0
     if isinstance(bs[0], list):  # multipart: nejdřív části, pak podtyp a rozšíření
         total = 0
         for part in bs:
             if not isinstance(part, list):
                 break
-            total += attachment_bytes(part)
+            total += attachment_bytes(part, depth + 1)
         return total
 
     def low(i):

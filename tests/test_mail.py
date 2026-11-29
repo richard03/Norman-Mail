@@ -257,6 +257,16 @@ class _StructM:
 
 
 class AttachmentSizeTest(unittest.TestCase):
+    def test_deep_nesting_does_not_overflow(self):
+        # podvržená zpráva s tisíci vnořenými multiparty nesmí shodit synchronizaci (RecursionError)
+        pdf = b'("application" "pdf" NIL NIL NIL "7bit" 1000 NIL ("attachment" NIL) NIL NIL)'
+        deep = b"(" * 5000 + pdf + b' "mixed")' * 5000
+        data = [b"1 (UID 9 BODYSTRUCTURE " + deep + b")"]
+        self.assertEqual(mail.fetch_attachment_sizes(_StructM(data), [9]), {9: 0})
+        shallow = b"(" * 3 + pdf + b' "mixed")' * 3
+        self.assertEqual(mail.fetch_attachment_sizes(_StructM([b"1 (UID 9 BODYSTRUCTURE " + shallow + b")"]), [9]),
+                         {9: 1000})
+
     def test_bodystructure_with_literal(self):
         data = [(b'1 (UID 7 BODYSTRUCTURE (("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1 NIL NIL NIL)'
                  b'("application" "pdf" ("name" {10}', b'f "x" .pdf'),
