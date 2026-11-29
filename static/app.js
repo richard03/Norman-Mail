@@ -1110,7 +1110,7 @@ function watchFrameMenu(frame) {
 
 // Tlačítka Akcí podle toho, kde zpráva je. ToDo: bez Třídění, odložení a archivace (tu dělá Vyřešeno); Důležité tam, kde zpráva důležitá
 // není; tlačítko kategorie, ve které zpráva už je, se nezobrazí; Spam: jen Není spam a Smazat; Smazané: jen Obnovit;
-// Odeslané: bez Třídění, ToDo, odložení a archivace.
+// Odeslané: bez Třídění, ToDo, odložení a archivace; Archiv: Do doručené pošty, odpověď, Třídění a Smazat.
 const ALL_ACTIONS = ['restore', 'replyAll', 'forward', 'todo', 'snoozeDay', 'snoozeWeek', 'archive',
                      'important', 'unimportant', 'notification', 'spam', 'rule', 'delete'];
 const SORTING_ACTIONS = ['important', 'unimportant', 'notification', 'spam', 'rule'];
@@ -1120,7 +1120,8 @@ function visibleActions(view) {
   if (type === 'trash') return ['restore'];
   if (type === 'spam') return ['spam', 'delete'];
   if (type === 'sent') return ['replyAll', 'forward', 'delete'];
-  if (type === 'archive') return ['restore', 'replyAll', 'forward', 'spam', 'delete'];
+  if (type === 'archive')  // Třídění vytáhne zprávu z archivu do doručené pošty (nebo pravidlem do složky)
+    return ['restore', 'replyAll', 'forward', 'important', 'unimportant', 'notification', 'spam', 'rule', 'delete'];
   if (view === 'todo') return ['replyAll', 'forward', 'todo', 'delete'];  // archivuje Vyřešeno
   return ALL_ACTIONS.filter(a => a !== 'restore'
     && (a !== 'important' || ['fyi', 'unimportant', 'notifications'].includes(view))
@@ -1311,10 +1312,14 @@ async function doAction(act, btn) {
     return moveItems([cur.item || { account_id: cur.accountId, folder: cur.folder, uid: cur.uid }], { type: 'trash' });
   if (act === 'replyAll') return withLoadedMessage(cur, () => reply(true));
   if (act === 'forward') return withLoadedMessage(cur, forward);
+  // z Archivu: přesun do doručené pošty rovnou do zvoleného pohledu (jako přetažení, s volbou pravidla)
+  const SORT_VIEWS = { important: 'important', unimportant: 'unimportant', notification: 'notifications' };
+  if (state.view.type === 'archive' && SORT_VIEWS[act])
+    return moveItems([itemOf(cur)], { type: 'inbox', view: SORT_VIEWS[act] });
   if (act === 'notification') return categorize(cur, 'notifications', btn);
   if (act === 'unimportant') return categorize(cur, 'unimportant', btn);
   if (act === 'important') return markImportant(cur, btn);
-  if (act === 'rule') return openRuleDialog(cur);
+  if (act === 'rule') return openFolderRuleDialog(cur);
   if (act === 'todo') return inTodo(cur) ? resolveMessage(cur, btn) : addTodo(cur, btn);
   if (act === 'snoozeDay' || act === 'snoozeWeek') return snooze(cur, act === 'snoozeDay' ? 1 : 7, btn);
   if (!MOVE_DONE[act]) return;
@@ -2899,7 +2904,7 @@ let ruleFor = null;  // zpráva (state.current), pro kterou je okno otevřené
 
 const stripPrefixes = s => String(s || '').replace(/^(\s*(re|fw|fwd|odp|vs|aw|wg)\s*(\[\d+\])?\s*:\s*)+/i, '').trim();
 
-function openRuleDialog(cur) {
+function openFolderRuleDialog(cur) {
   if (!cur) return;
   ruleFor = cur;
   const m = cur.data || cur.item || {};
