@@ -223,7 +223,7 @@ messages.count:
 nav.sentTitle: "Sent messages from all accounts"
 nav.spamTitle: "Spam from all accounts"
 nav.trashTitle: "Deleted messages from all accounts"
-nav.noAccounts: "You don't have any account yet. Start with the “Add account” button."
+nav.noAccounts: "You don't have any account yet. Add one in Settings → Accounts."
 nav.folderNoAccount: "{name} – no account set"
 folder.setTargetAccount: "Set the target account"
 nav.folderSettings: "Folder settings"

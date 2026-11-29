@@ -516,8 +516,8 @@ dialog label.option input { width: 16px; height: 16px; padding: 0; margin: 0; ac
 .folder-ico { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; color: var(--muted); }
 .ufolder-item .edit { visibility: hidden; }
 .ufolder-item:hover .edit, .ufolder-item.active .edit { visibility: visible; }
-.settings-list .add-folder:not(.active) { color: var(--muted); }
-.settings-list .add-folder:hover { color: var(--text); }
+.settings-list .add-item:not(.active) { color: var(--muted); }
+.settings-list .add-item:hover { color: var(--text); }
 .menu {
   position: absolute; right: 0; top: calc(100% + 4px); z-index: 50; min-width: 100%; width: max-content; max-width: 260px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 4px;

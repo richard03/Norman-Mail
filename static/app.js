@@ -2705,17 +2705,15 @@ function updatePasswordRequirement() {
 $('#accountForm').addEventListener('input', updatePasswordRequirement);
 $('#accountForm').addEventListener('change', updatePasswordRequirement);
 
-/** Nový účet: samostatné okno (formulář se do něj vrátí, pokud byl naposledy v Nastavení). */
+/** Účet se upravuje i přidává v Nastavení → Účty (bez id = nový účet). */
 function openAccountDialog(id = null) {
-  if (id) return openSettings('account', id);  // existující účet se upravuje v Nastavení → Účty
-  $('#accountDialog').prepend($('#accountForm'));
-  fillAccountForm(null);
-  $('#accountDialog').showModal();
+  return openSettings('account', id || null);
 }
 
-/** Nastavení → Účty → účet: stejný formulář jako v okně, jen přenesený do prostředního sloupce. */
+/** Nastavení → Účty → účet (bez id = nový účet): formulář účtu v prostředním sloupci. */
 function openAccountSettings(id) {
-  if (!accById(id)) return showSettingsSection('none', 'accounts');
+  id = id || null;
+  if (id && !accById(id)) return showSettingsSection('none', 'accounts');
   settingsAccount = id;
   $('#settingsAccountHost').appendChild($('#accountForm'));
   fillAccountForm(id);
@@ -2729,8 +2727,7 @@ function leaveAccountSettings() {
 
 /** Po uložení / smazání / přihlášení přes Google: okno zavřít, v Nastavení aktualizovat seznam účtů. */
 function accountDone(deleted = false) {
-  if ($('#accountDialog').open) $('#accountDialog').close();
-  else if (accountInSettings() && $('#settingsDialog').open) {
+  if (accountInSettings() && $('#settingsDialog').open) {
     if (deleted) showSettingsSection('none', 'accounts');
     else openAccountSettings(state.editingId);
   }
@@ -2842,6 +2839,7 @@ async function googleLogin() {
       if (res.status === 'error') { setGoogleStatus(res.error, 'bad'); return; }
       toast(t('account.googleConnected'));
       delete state.folders[res.account_id];
+      state.editingId = res.account_id;  // nový účet: Nastavení pak ukáže jeho nastavení
       await loadAccounts();
       accountDone();
       loadList({ quiet: true });
@@ -2861,7 +2859,6 @@ $('#gSaveConfig').addEventListener('click', async () => {
     googleLogin();
   } catch (err) { setGoogleStatus(err.message, 'bad'); }
 });
-$('#accountDialog').addEventListener('close', stopGooglePolling);
 
 $('#presetSelect').addEventListener('change', e => applyPreset(e.target.value));
 $('#accountForm').email.addEventListener('change', e => {
@@ -2886,6 +2883,7 @@ $('#accountForm').addEventListener('submit', async e => {
                    : await api('/api/accounts', { method: 'POST', body });
     toast(id ? t('account.saved') : t('account.added'));
     delete state.folders[res.id];
+    state.editingId = res.id;  // nový účet: Nastavení pak ukáže jeho nastavení
     await loadAccounts();
     accountDone();
     if (!id && state.accounts.length === 1) setView({ type: 'unified', filter: 'important' }); else loadList({ quiet: true });
@@ -2915,8 +2913,6 @@ $('#deleteAccountBtn').addEventListener('click', async e => {
     toast(t('account.deleted'));
   } catch (err) { $('#accountError').textContent = err.message; }
 });
-
-$('#addAccountBtn').addEventListener('click', () => openAccountDialog());
 
 // ------------------------------------------------------------------ uživatelské složky
 
@@ -3421,7 +3417,7 @@ function renderSettingsList() {
         <span class="label">${esc(f.name)}</span>${acc ? '' : `<span class="warn-mark" title="${esc(t('folder.setTargetAccount'))}">!</span>`}</button>`;
     }).join('');
     // nová složka: formulář složky bez id (bez účtu nejde složku k ničemu připojit)
-    const addFolder = state.accounts.length ? `<button type="button" data-section="folder" class="add-folder ${active('folder', null)}">
+    const addFolder = state.accounts.length ? `<button type="button" data-section="folder" class="add-item ${active('folder', null)}">
         <span class="label">${esc(t('nav.addFolder'))}</span></button>` : '';
     list.innerHTML = todo + NAV_SEP + views.join('') + NAV_SEP + item(byKey.archive) + userFolders + addFolder
       + NAV_SEP + item(byKey.sent) + NAV_SEP + item(byKey.spam) + item(byKey.trash);
@@ -3429,7 +3425,8 @@ function renderSettingsList() {
     list.innerHTML = state.accounts.map(a =>
       `<button type="button" data-section="account" data-acc-id="${esc(a.id)}" title="${esc(a.email)}" class="${active('account', a.id)}">
         <span class="dot" style="background:${accColor(a.id)}"></span><span class="label">${esc(a.name || a.email)}</span></button>`
-    ).join('');
+    ).join('') + `<button type="button" data-section="account" class="add-item ${active('account', null)}">
+        <span class="label">${esc(t('sidebar.addAccount'))}</span></button>`;
   } else list.innerHTML = '';
   $('#settingsDialog').querySelectorAll('.settings-nav [data-group]').forEach(b =>
     b.classList.toggle('active', b.dataset.group === settingsGroup));
@@ -3439,7 +3436,7 @@ function renderSettingsList() {
  *  id = uživatelská složka (section 'folder') nebo účet (section 'account'). */
 async function openSettings(section = settingsSection, id = section === 'account' ? settingsAccount : state.editingFolder) {
   if (section === 'folder' && id && !state.userFolders.some(f => f.id === id)) section = 'app';
-  if (section === 'account' && !accById(id)) section = 'app';
+  if (section === 'account' && id && !accById(id)) section = 'app';
   $('#spamRules').innerHTML = $('#notificationsRules').innerHTML = $('#unimportantRules').innerHTML =
     `<li class="empty-rules">${esc(t('common.loading'))}</li>`;
   renderSettingOptions();

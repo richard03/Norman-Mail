@@ -220,7 +220,7 @@ messages.count:
 nav.sentTitle: "Odeslané zprávy ze všech účtů"
 nav.spamTitle: "Spam ze všech účtů"
 nav.trashTitle: "Smazané zprávy ze všech účtů"
-nav.noAccounts: "Zatím nemáte žádný účet. Začněte tlačítkem „Přidat účet“."
+nav.noAccounts: "Zatím nemáte žádný účet. Přidejte ho v Nastavení → Účty."
 nav.folderNoAccount: "{name} – nemá nastavený účet"
 folder.setTargetAccount: "Nastavte cílový účet"
 nav.folderSettings: "Nastavení složky"
