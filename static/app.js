@@ -222,9 +222,24 @@ function renderSidebar() {
               <span class="label">${esc(t(label))}</span>${badge(vu[filter])}</div>`;
       if (filter === 'todo') h += NAV_SEP;
     }
+    h += NAV_SEP;
     // Archiv: archivované zprávy všech účtů; nepřečtené nepočítá
     h += `<div class="nav-item unified archive-item ${state.view.type === 'archive' ? 'active' : ''}" data-archive
             title="${esc(t('nav.archiveTitle'))}">${ARCHIVE_ICON}<span class="label">${esc(t('view.archive'))}</span></div>`;
+    // vlastní složky aplikace: hned za Archivem
+    if (state.accounts.length) {
+      for (const f of state.userFolders) {
+        const active = state.view.type === 'ufolder' && state.view.id === f.id;
+        const facc = accById(f.account_id);
+        const tip = facc ? `${f.name} – ${facc.name || facc.email}: ${decodeFolderName(f.imap_name)}` : t('nav.folderNoAccount', { name: f.name });
+        h += `<div class="nav-item ufolder-item ${active ? 'active' : ''}" data-ufolder="${f.id}" title="${esc(tip)}">
+            <svg class="folder-ico" viewBox="0 0 24 24" style="color:${facc ? accColor(facc.id) : 'var(--danger)'}"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="label">${esc(f.name)}</span>${facc ? badge(f.unread) : `<span class="warn-mark" title="${esc(t('folder.setTargetAccount'))}">!</span>`}
+            <button class="icon-btn small edit" data-edit-folder="${f.id}" title="${esc(t('nav.folderSettings'))}">⚙</button>
+          </div>`;
+      }
+    }
+    h += NAV_SEP;
     // Odeslané: odeslaná pošta všech účtů
     h += `<div class="nav-item unified sent-item ${state.view.type === 'sent' ? 'active' : ''}" data-sent
             title="${esc(t('nav.sentTitle'))}">${SENT_ICON}<span class="label">${esc(t('view.sent'))}</span></div>`;
@@ -240,21 +255,8 @@ function renderSidebar() {
     h += NAV_SEP;
   }
   if (!state.accounts.length) h += `<p class="muted pad">${esc(t('nav.noAccounts'))}</p>`;
-  if (state.accounts.length) {
-    for (const f of state.userFolders) {
-      const active = state.view.type === 'ufolder' && state.view.id === f.id;
-      const facc = accById(f.account_id);
-      const tip = facc ? `${f.name} – ${facc.name || facc.email}: ${decodeFolderName(f.imap_name)}` : t('nav.folderNoAccount', { name: f.name });
-      h += `<div class="nav-item ufolder-item ${active ? 'active' : ''}" data-ufolder="${f.id}" title="${esc(tip)}">
-          <svg class="folder-ico" viewBox="0 0 24 24" style="color:${facc ? accColor(facc.id) : 'var(--danger)'}"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-          <span class="label">${esc(f.name)}</span>${facc ? badge(f.unread) : `<span class="warn-mark" title="${esc(t('folder.setTargetAccount'))}">!</span>`}
-          <button class="icon-btn small edit" data-edit-folder="${f.id}" title="${esc(t('nav.folderSettings'))}">⚙</button>
-        </div>`;
-    }
-    h += `<div class="nav-item add-folder" data-add-folder>${esc(t('nav.addFolder'))}</div>`;
-  }
   if (state.dragItems) setTimeout(markDropCandidates, 0);  // překreslení během přetahování
-  if (state.accounts.length) h += NAV_SEP + `<div class="nav-section">${esc(t('nav.accounts'))}</div>`;
+  if (state.accounts.length) h += `<div class="nav-section">${esc(t('nav.accounts'))}</div>`;
   for (const a of state.accounts) {
     // Účet není seznam zpráv (ty jsou v pohledech a složkách nahoře) – kliknutí otevře jeho nastavení.
     const error = state.folderErrors[a.id];
@@ -269,14 +271,13 @@ function renderSidebar() {
 }
 
 $('#accounts').addEventListener('click', e => {
-  const el = e.target.closest('[data-edit-folder],[data-add-folder],[data-ufolder],[data-retry],[data-trash],[data-spam],[data-sent],[data-archive],[data-unified],[data-acc]');
+  const el = e.target.closest('[data-edit-folder],[data-ufolder],[data-retry],[data-trash],[data-spam],[data-sent],[data-archive],[data-unified],[data-acc]');
   if (!el) return;
   if (el.hasAttribute('data-trash')) return setView({ type: 'trash' });
   if (el.hasAttribute('data-archive')) return setView({ type: 'archive' });
   if (el.hasAttribute('data-sent')) return setView({ type: 'sent' });
   if (el.hasAttribute('data-spam')) return setView({ type: 'spam' });
   if (el.dataset.editFolder) return openFolderDialog(+el.dataset.editFolder);
-  if (el.hasAttribute('data-add-folder')) return openFolderDialog(null);
   if (el.dataset.ufolder) {
     const f = state.userFolders.find(x => x.id === +el.dataset.ufolder);
     return setView({ type: 'ufolder', id: +el.dataset.ufolder, title: f?.name || t('common.folder') });
@@ -3415,7 +3416,10 @@ function renderSettingsList() {
       return `<button type="button" data-section="folder" data-folder-id="${f.id}" title="${esc(f.name)}" class="${active('folder', f.id)}">
         <svg class="folder-ico" viewBox="0 0 24 24" style="color:${acc ? accColor(acc.id) : 'var(--danger)'}"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
         <span class="label">${esc(f.name)}</span>${acc ? '' : `<span class="warn-mark" title="${esc(t('folder.setTargetAccount'))}">!</span>`}</button>`;
-    }).join('');
+    }).join('')
+      // nová složka: formulář složky bez id (bez účtu nejde složku k ničemu připojit)
+      + (state.accounts.length ? `<button type="button" data-section="folder" class="add-folder ${active('folder', null)}">
+        <span class="label">${esc(t('nav.addFolder'))}</span></button>` : '');
   } else if (settingsGroup === 'accounts') {
     list.innerHTML = state.accounts.map(a =>
       `<button type="button" data-section="account" data-acc-id="${esc(a.id)}" title="${esc(a.email)}" class="${active('account', a.id)}">
