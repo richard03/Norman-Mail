@@ -125,6 +125,7 @@ def languages():
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")  # poznámky k vydání (→, uvozovky) v konzoli Windows (cp1250)
     ap = argparse.ArgumentParser(description="Vydání Norman Mail na GitHub Releases")
     ap.add_argument("--genkey", action="store_true", help="jednorázově vytvořit klíč pro podepisování")
     ap.add_argument("--notes", default="", help="poznámky k vydání (ukážou se v aplikaci)")
