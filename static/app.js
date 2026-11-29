@@ -617,7 +617,8 @@ function renderList() {
         ${m.has_attachments ? clipIcon() : ''}
         <span class="date">${m.snoozed_until ? `<span title="${esc(t('list.snoozedUntil', { when: fmtSnooze(m.snoozed_until) }))}">⏰</span> ` : ''}${m.flagged ? '★ ' : ''}${fmtDate(m.date)}</span>
       </div>
-      <div class="subject">${m.resolved ? `<span class="tag resolved">${esc(t('tag.resolvedTask'))}</span>` : ''}${esc(shownSubject(m.subject))}</div>
+      <div class="subject">${esc(shownSubject(m.subject))}</div>
+      ${m.resolved ? `<div class="msg-tags">${RESOLVED_TAG()}</div>` : ''}
       ${multi ? `<div class="acc-label">${esc(accById(m.account_id)?.name || '')}${isSearch && m.folder_label
         ? ` · <span class="folder-label">${esc(m.folder_label)}</span>` : ''}</div>` : ''}
     </li>`;
@@ -625,6 +626,9 @@ function renderList() {
 }
 
 /** Smazané: dole počet zpráv a tlačítko Vyprázdnit. */
+/** Tag Vyřešený úkol – stejně v seznamu zpráv i v Kontextu. */
+const RESOLVED_TAG = () => `<span class="tag resolved">${esc(t('tag.resolvedTask'))}</span>`;
+
 function renderTrashFooter() {
   const isTrash = state.view.type === 'trash';
   $('#listFooter').hidden = !isTrash;
@@ -2106,6 +2110,7 @@ function renderContext() {
     const fromMe = m.from[0]?.addr.toLowerCase() === me;
     const who = fromMe ? t('context.meTo', { to: shortAddr(m.to) }) : shortAddr(m.from);
     const tags = m.reasons.filter(r => !HIDDEN_REASONS.includes(r)).map(r => `<span class="tag">${esc(REASONS[r] ? t(REASONS[r]) : r)}</span>`);
+    if (m.resolved) tags.unshift(RESOLVED_TAG());
     if (m.folder_role !== 'inbox')
       tags.unshift(`<span class="tag folder ${m.folder_role === 'junk' ? 'spam' : ''}">${esc(m.folder_display)}</span>`);
     const sel = state.ctxSelected.has(keyOf(m)) ? 'selected' : '';
