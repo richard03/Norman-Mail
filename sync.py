@@ -1,5 +1,6 @@
 """Synchronizace IMAP -> lokální databáze na pozadí a probouzení odložených zpráv."""
 
+import imaplib
 import logging
 import queue
 import threading
@@ -180,6 +181,7 @@ class SyncManager:
                                     busy |= not self.sync_folder(acc, f["name"], max_batches=BACKFILL_BATCHES)
                                 if f["role"] != "trash":
                                     busy |= not self.backfill_refs(acc, f["name"])
+                                busy |= not self.backfill_attachments(acc, f["name"])
                             except Exception as e:
                                 self._error(acc, e)
                                 break
@@ -299,6 +301,25 @@ class SyncManager:
             # zprávy, které server už nevrátil (smazané mezitím), dostanou prázdné odkazy – jinak by se stahovaly stále
             self.db.set_refs(acc["id"], folder, {u: got.get(u, []) for u in uids})
         return not self.db.missing_refs(acc["id"], folder, 1)
+
+    def backfill_attachments(self, acc, folder, batches=REFS_BATCHES) -> bool:
+        """Velikost příloh u zpráv stažených dřív, než se zjišťovala – po dávkách. Vrací True, když už nic nechybí."""
+        for _ in range(batches):
+            uids = self.db.missing_attach_sizes(acc["id"], folder, BATCH)
+            if not uids:
+                return True
+            with self.pool.get(acc) as M:
+                mail._select(M, folder, readonly=True)
+                try:
+                    got = mail.fetch_attachment_sizes(M, uids)
+                except imaplib.IMAP4.abort:
+                    raise  # spojení – zkusí se v dalším cyklu
+                except (mail.MailError, imaplib.IMAP4.error, ValueError, IndexError, TypeError):
+                    got = dict.fromkeys(uids, -1)  # server strukturu nevrátí – nezjistitelné, ikona přílohy zůstane
+            # zprávy, které server už nevrátil (smazané mezitím), dostanou 0 – jinak by se stahovaly stále
+            self.db.set_attach_sizes(acc["id"], folder, {u: got.get(u, 0) for u in uids})
+            self.db.bump()  # tagy velikosti v seznamu
+        return not self.db.missing_attach_sizes(acc["id"], folder, 1)
 
     # ------------------------------------------------------------------ koš („Smazané“)
 

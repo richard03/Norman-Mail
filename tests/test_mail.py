@@ -236,6 +236,53 @@ class ParseMessageTest(unittest.TestCase):
         self.assertTrue(text.endswith("Řádek 1\r\nŘádek 2"))
 
 
+PDF_MAIL = (b"From: Eva <eva@x.cz>\r\nTo: me@example.com\r\nSubject: Faktura\r\nMessage-ID: <pdf@x>\r\n"
+            b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"M\"\r\n\r\n"
+            b"--M\r\nContent-Type: multipart/related; boundary=\"R\"\r\n\r\n"
+            b"--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Ahoj <img src=\"cid:logo\"></p>\r\n"
+            b"--R\r\nContent-Type: image/png; name=\"logo.png\"\r\nContent-ID: <logo>\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\r\n--R--\r\n"
+            b"--M\r\nContent-Type: application/pdf; name=\"f.pdf\"\r\nContent-Disposition: attachment; filename=\"f.pdf\"\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n" + b"A" * 76 + b"\r\n" + b"A" * 76 + b"\r\n--M--\r\n")
+
+
+
+class _StructM:
+    """Odpověď serveru na FETCH BODYSTRUCTURE (s literálem v názvu souboru)."""
+    def __init__(self, data):
+        self.data = data
+
+    def uid(self, *args):
+        return "OK", self.data
+
+
+class AttachmentSizeTest(unittest.TestCase):
+    def test_bodystructure_with_literal(self):
+        data = [(b'1 (UID 7 BODYSTRUCTURE (("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1 NIL NIL NIL)'
+                 b'("application" "pdf" ("name" {10}', b'f "x" .pdf'),
+                b') NIL NIL "base64" 78000 NIL ("attachment" ("filename" "f.pdf")) NIL NIL)'
+                b'("message" "rfc822" NIL NIL NIL "7bit" 500 NIL ("text" "plain" NIL NIL NIL "7bit" 3 1) 20)'
+                b' "mixed" ("boundary" "x") NIL NIL))',
+                b'2 (UID 8 BODYSTRUCTURE ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1 NIL NIL NIL))']
+        self.assertEqual(mail.fetch_attachment_sizes(_StructM(data), [7, 8]), {7: 57000 + 500, 8: 0})
+
+    def test_inline_image_not_counted(self):
+        image = [b"image", b"png", [b"name", b"logo.png"], b"<logo>", None, b"base64", 780]
+        self.assertEqual(mail.attachment_bytes(image), 0)
+        self.assertEqual(mail.attachment_bytes(image[:3] + [None] + image[4:]), 570)  # bez Content-ID = soubor
+        apple = [b"application", b"pdf", [b"name", b"a.pdf"], None, None, b"7bit", 100, None, [b"inline", None]]
+        self.assertEqual(mail.attachment_bytes(apple), 100)  # pojmenovaný soubor i s dispozicí inline
+
+    def test_header_records(self):
+        M = FakeIMAP(PLAIN)
+        plain = M.add("INBOX", make_raw(mid="<1@x>"))
+        pdf = M.add("INBOX", PDF_MAIL)
+        mail._select(M, "INBOX", readonly=True)
+        recs = {r["uid"]: r for r in mail.fetch_header_records(M, [plain, pdf])}
+        self.assertEqual((recs[plain]["attach_size"], recs[plain]["has_attachments"]), (0, False))
+        self.assertEqual((recs[pdf]["attach_size"], recs[pdf]["has_attachments"]), (154 * 57 // 78, True))
+
+
 class FolderTest(unittest.TestCase):
     def test_list_folders_roles_and_counts(self):
         M = FakeIMAP(PLAIN)

@@ -767,6 +767,7 @@ todo.added: "Zpráva je v ToDo"
 todo.resolvedArchived: "Vyřešeno a archivováno"
 todo.resolvedInFolder: "Vyřešeno, zpráva je zpátky ve složce {folder}"
 tag.resolvedTask: "Vyřešený úkol"
+tag.attachSizeTitle: "Celková velikost příloh"
 err.todoInboxOnly: "Do ToDo jde přesunout jen zpráva z doručené pošty nebo z vlastní složky."
 
 # Dialog při ručním přesunu

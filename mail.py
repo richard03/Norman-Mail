@@ -687,7 +687,7 @@ def set_flag(M, folder, uid, flag, value):
 # Synchronizace do lokální databáze
 # --------------------------------------------------------------------------
 
-LIST_FIELDS = {"uid", "subject", "from", "to", "date", "seen", "flagged", "has_attachments", "size"}
+LIST_FIELDS = {"uid", "subject", "from", "to", "date", "seen", "flagged", "has_attachments", "size", "attach_size"}
 HEADER_FIELDS = "FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE AUTHENTICATION-RESULTS"
 MID_RE = re.compile(r"<[^<>\s,]+>")
 
@@ -794,19 +794,142 @@ def header_record(uid, flags, size, h) -> dict:
 
 
 def fetch_header_records(M, uids) -> list:
-    """Metadata pro dané UID ve vybrané složce."""
+    """Metadata pro dané UID ve vybrané složce. attach_size = velikost příloh v bajtech podle BODYSTRUCTURE
+    (None = nezjištěno, doplní se později); když je známá, řídí se jí i has_attachments."""
     if not uids:
         return []
     uidset = ",".join(u.decode() if isinstance(u, bytes) else str(u) for u in uids)
     typ, data = M.uid("FETCH", uidset, f"(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])")
-    out = []
+    out, structured = [], []
     for meta, lit in _parse_fetch(data):
         m = UID_RE.search(meta)
         if not m or not lit:
             continue
         size = SIZE_RE.search(meta)
         h = email.message_from_bytes(lit, policy=policy.compat32)
-        out.append(header_record(int(m.group(1)), _flags(meta), int(size.group(1)) if size else 0, h))
+        rec = header_record(int(m.group(1)), _flags(meta), int(size.group(1)) if size else 0, h)
+        # prostá textová zpráva přílohy nemá – strukturu stačí stáhnout u ostatních (multipart, soubor…)
+        ctype = get_header(h, "Content-Type").strip().lower()
+        rec["attach_size"] = 0 if not ctype or ctype.startswith("text/") else None
+        if rec["attach_size"] is None:
+            structured.append(rec["uid"])
+        out.append(rec)
+    if structured:
+        try:
+            sizes = fetch_attachment_sizes(M, structured)
+        except (MailError, imaplib.IMAP4.error, ValueError, IndexError, TypeError):
+            sizes = {}  # zkusí se znovu při doplňování (Synchronizer.backfill_attachments)
+        for rec in out:
+            if rec["uid"] in sizes:
+                rec["attach_size"] = sizes[rec["uid"]]
+    for rec in out:
+        if rec["attach_size"] is not None:
+            rec["has_attachments"] = rec["attach_size"] > 0
+    return out
+
+
+# --- velikost příloh z BODYSTRUCTURE (bez stahování zprávy)
+
+_TOKEN_RE = re.compile(rb'\s*(?:(\()|(\))|"((?:[^"\\]|\\.)*)"|([^\s()"]+))')
+_LITERAL_END_RE = re.compile(rb"\{\d+\}\s*$")
+
+
+def _imap_tokens(data):
+    """Odpověď FETCH (bytes a dvojice (začátek, literál)) jako proud tokenů ('(' / ')' / 's' řetězec / 'a' atom)."""
+    for part in data or []:
+        if isinstance(part, tuple):
+            yield from _scan(_LITERAL_END_RE.sub(b"", part[0]))
+            yield "s", part[1]
+        elif isinstance(part, bytes):
+            yield from _scan(part)
+
+
+def _scan(b):
+    pos = 0
+    while (m := _TOKEN_RE.match(b, pos)) and m.end() > pos:
+        pos = m.end()
+        if m.group(1):
+            yield "(", None
+        elif m.group(2):
+            yield ")", None
+        elif m.group(3) is not None:
+            yield "s", re.sub(rb"\\(.)", rb"\1", m.group(3))
+        else:
+            yield "a", m.group(4)
+
+
+def _imap_parse(tokens) -> list:
+    """Tokeny na vnořené seznamy; NIL = None, čísla = int, ostatní bytes."""
+    stack = [[]]
+    for kind, val in tokens:
+        if kind == "(":
+            stack.append([])
+        elif kind == ")":
+            if len(stack) > 1:
+                done = stack.pop()
+                stack[-1].append(done)
+        elif kind == "s":
+            stack[-1].append(val)
+        else:
+            stack[-1].append(None if val.upper() == b"NIL" else int(val) if val.isdigit() else val)
+    return stack[0]
+
+
+def _pairs(v) -> dict:
+    """Seznam parametrů ("name" "x.pdf" …) na slovník s malými klíči."""
+    if not isinstance(v, list):
+        return {}
+    return {k.lower(): val for k, val in zip(v[::2], v[1::2]) if isinstance(k, bytes)}
+
+
+def attachment_bytes(bs) -> int:
+    """Velikost příloh (po dekódování, v bajtech) podle BODYSTRUCTURE části. Příloha = část s dispozicí
+    attachment, přeposlaná zpráva, nebo pojmenovaný soubor kromě obrázku vloženého do HTML (Content-ID)."""
+    if not isinstance(bs, list) or not bs:
+        return 0
+    if isinstance(bs[0], list):  # multipart: nejdřív části, pak podtyp a rozšíření
+        total = 0
+        for part in bs:
+            if not isinstance(part, list):
+                break
+            total += attachment_bytes(part)
+        return total
+
+    def low(i):
+        v = bs[i] if len(bs) > i else None
+        return v.decode("ascii", "replace").lower() if isinstance(v, bytes) else ""
+    mtype, sub, enc = low(0), low(1), low(5)
+    size = bs[6] if len(bs) > 6 and isinstance(bs[6], int) else 0
+    params = _pairs(bs[2] if len(bs) > 2 else None)
+    rfc822 = (mtype, sub) == ("message", "rfc822")
+    di = 9 if mtype == "text" else 11 if rfc822 else 8  # pozice dispozice (za MD5)
+    disp = bs[di] if len(bs) > di else None
+    dtype = disp[0].lower() if isinstance(disp, list) and disp and isinstance(disp[0], bytes) else b""
+    dparams = _pairs(disp[1]) if isinstance(disp, list) and len(disp) > 1 else {}
+    named = b"name" in params or b"filename" in dparams
+    embedded = mtype == "image" and len(bs) > 3 and bs[3] is not None and dtype != b"attachment"
+    if not (dtype == b"attachment" or rfc822 or (named and not embedded)):
+        return 0
+    if enc == "base64":  # řádky po 76 znacích + CRLF: 57 bajtů dat na 78 bajtů
+        return size * 57 // 78
+    return size
+
+
+def fetch_attachment_sizes(M, uids) -> dict:
+    """{uid: velikost příloh v bajtech} ve vybrané složce. UID, které server nevrátil, chybí."""
+    if not uids:
+        return {}
+    typ, data = M.uid("FETCH", ",".join(str(u) for u in uids), "(UID BODYSTRUCTURE)")
+    if typ != "OK":
+        raise MailError(tr("err.messageList"))
+    out, items = {}, _imap_parse(_imap_tokens(data))
+    for item in items:
+        if not isinstance(item, list):
+            continue  # pořadové číslo zprávy
+        fields = dict(zip(item[::2], item[1::2]))
+        uid, bs = fields.get(b"UID"), fields.get(b"BODYSTRUCTURE")
+        if isinstance(uid, int) and isinstance(bs, list):
+            out[uid] = attachment_bytes(bs)
     return out
 
 

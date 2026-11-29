@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS messages(
     from_addrs TEXT, to_addrs TEXT, cc_addrs TEXT,   -- ",a@b.cz,c@d.cz," pro rychlé hledání
     date REAL, seen INTEGER, flagged INTEGER, has_attachments INTEGER, size INTEGER,
     refs TEXT,                                        -- ",<id1>,<id2>," (In-Reply-To + References); NULL = nestaženo
+    attach_size INTEGER,                              -- velikost příloh v bajtech (BODYSTRUCTURE); NULL = nezjištěno
     PRIMARY KEY(account_id, folder, uid));
 CREATE INDEX IF NOT EXISTS ix_messages_date ON messages(account_id, folder, date);
 CREATE INDEX IF NOT EXISTS ix_messages_subject ON messages(account_id, base_subject);
@@ -453,6 +454,8 @@ class Database:
         # migrace: „ihned / až po přečtení“ má každé pravidlo zvlášť (dřív celá složka) – převzít nastavení složky
         if "refs" not in {r[1] for r in self._conn.execute("PRAGMA table_info(messages)")}:
             self._conn.execute("ALTER TABLE messages ADD COLUMN refs TEXT")  # migrace: hlavičky vlákna
+        if "attach_size" not in {r[1] for r in self._conn.execute("PRAGMA table_info(messages)")}:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN attach_size INTEGER")  # migrace: velikost příloh
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(user_folders)")}
         if "auto_sort" not in cols:  # migrace: filtr podobnosti smí do složky řadit sám
             self._conn.execute("ALTER TABLE user_folders ADD COLUMN auto_sort INTEGER DEFAULT 0")
@@ -584,11 +587,11 @@ class Database:
                  json.dumps(r["from"], ensure_ascii=False), json.dumps(r["to"], ensure_ascii=False),
                  json.dumps(r["cc"], ensure_ascii=False), _addrs(r["from"]), _addrs(r["to"]), _addrs(r["cc"]),
                  r["date"], int(r["seen"]), int(r["flagged"]), int(r["has_attachments"]), r["size"],
-                 _refs(r["refs"]) if "refs" in r else None)
+                 _refs(r["refs"]) if "refs" in r else None, r.get("attach_size"))
                 for r in records if not r.get("deleted")]
         def run(c):
             new = self._new_records(c, acc_id, folder, records)
-            c.executemany("INSERT OR REPLACE INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            c.executemany("INSERT OR REPLACE INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             if new and folder == "INBOX":  # nové zprávy zařadí platná pravidla (už zařazené zůstanou, jak jsou)
                 for i in range(0, len(new), 500):
                     part = [r["uid"] for r in new[i:i + 500]]
@@ -637,6 +640,7 @@ class Database:
             "from": json.loads(r["from_json"]), "to": json.loads(r["to_json"]), "cc": json.loads(r["cc_json"]),
             "date": r["date"], "seen": bool(r["seen"]), "flagged": bool(r["flagged"]),
             "has_attachments": bool(r["has_attachments"]), "size": r["size"],
+            "attach_size": r["attach_size"] if "attach_size" in r.keys() else None,
             "snoozed_until": r["snoozed_until"] if "snoozed_until" in r.keys() else None,
             "notification": "category" in r.keys() and r["category"] == "notifications",
             "unimportant": "category" in r.keys() and r["category"] == "unimportant",
@@ -1572,6 +1576,19 @@ class Database:
         """UID zpráv, u kterých ještě nejsou stažené hlavičky vlákna (nejnovější první)."""
         return [r[0] for r in self._q("""SELECT uid FROM messages WHERE account_id=? AND folder=? AND refs IS NULL
                                          ORDER BY uid DESC LIMIT ?""", (acc_id, folder, limit))]
+
+    def missing_attach_sizes(self, acc_id, folder, limit) -> list:
+        """UID zpráv s přílohou, u kterých ještě není zjištěná velikost příloh (nejnovější první)."""
+        return [r[0] for r in self._q("""SELECT uid FROM messages WHERE account_id=? AND folder=? AND attach_size IS NULL
+                                         AND has_attachments=1 ORDER BY uid DESC LIMIT ?""", (acc_id, folder, limit))]
+
+    def set_attach_sizes(self, acc_id, folder, sizes):
+        """sizes: {uid: velikost příloh v bajtech}; bez příloh (0) zpráva přestane mít ikonu přílohy,
+        -1 = nezjistitelné (server strukturu nevrací) – ikona zůstane, velikost se neukáže."""
+        self._tx(lambda c: c.executemany(
+            "UPDATE messages SET attach_size=?, has_attachments=CASE WHEN ?<0 THEN has_attachments ELSE ? END "
+            "WHERE account_id=? AND folder=? AND uid=?",
+            [(v, v, int(v > 0), acc_id, folder, u) for u, v in sizes.items()]))
 
     def set_refs(self, acc_id, folder, refs):
         """refs: {uid: [Message-ID]}"""

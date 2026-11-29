@@ -626,6 +626,17 @@ function renderList() {
 /** Smazané: dole počet zpráv a tlačítko Vyprázdnit. */
 /** Tag Vyřešený úkol – stejně v seznamu zpráv i v Kontextu. */
 const RESOLVED_TAG = () => `<span class="tag resolved">${esc(t('tag.resolvedTask'))}</span>`;
+/** Velikost příloh v MB: do 0,9 MB včetně na desetiny nahoru (0,1 MB…0,9 MB), větší na celé (1 MB, 40 MB). */
+function fmtAttachSize(bytes) {
+  const MB = 1024 * 1024;
+  if (bytes <= 0.9 * MB) {
+    const tenths = Math.max(1, Math.ceil(bytes * 10 / MB));
+    return `${(tenths / 10).toLocaleString(I18N.locale, { minimumFractionDigits: 1 })} MB`;
+  }
+  return `${Math.round(bytes / MB).toLocaleString(I18N.locale)} MB`;
+}
+const attachSizeTag = bytes => `<span class="tag" title="${esc(t('tag.attachSizeTitle'))}">${fmtAttachSize(bytes)}</span>`;
+
 /** Tag účtu zprávy – v seznamu zpráv z více účtů i v Kontextu. */
 const accountTag = accId => `<span class="tag">${esc(accById(accId)?.name || '')}</span>`;
 
@@ -635,6 +646,7 @@ function msgTags(m, multi, isSearch) {
   const tags = [];
   if (multi) tags.push(accountTag(m.account_id));
   if (isSearch && m.folder_label) tags.push(`<span class="tag folder">${esc(m.folder_label)}</span>`);
+  if (m.attach_size > 0) tags.push(attachSizeTag(m.attach_size));
   if (m.resolved) tags.push(RESOLVED_TAG());
   return tags.length ? `<div class="msg-tags">${tags.join('')}</div>` : '';
 }
@@ -2121,6 +2133,7 @@ function renderContext() {
     const who = fromMe ? t('context.meTo', { to: shortAddr(m.to) }) : shortAddr(m.from);
     const tags = m.reasons.filter(r => !HIDDEN_REASONS.includes(r)).map(r => `<span class="tag">${esc(REASONS[r] ? t(REASONS[r]) : r)}</span>`);
     if (m.resolved) tags.unshift(RESOLVED_TAG());
+    if (m.attach_size > 0) tags.unshift(attachSizeTag(m.attach_size));
     if (m.folder_role !== 'inbox')
       tags.unshift(`<span class="tag folder ${m.folder_role === 'junk' ? 'spam' : ''}">${esc(m.folder_display)}</span>`);
     if (state.accounts.length > 1) tags.unshift(accountTag(m.account_id));

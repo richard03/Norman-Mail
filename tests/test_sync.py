@@ -161,6 +161,22 @@ class SyncFolderTest(SyncBase):
         self.assertTrue(self.s.backfill_refs(self.A, "INBOX"))
         self.assertEqual(self.d.refs_of("a", "INBOX", 1), ["<1@x>"])
 
+    def test_backfill_attachments(self):
+        from test_mail import PDF_MAIL
+        self.M.add("INBOX", PDF_MAIL)
+        self.s.sync_folder(self.A, "INBOX")
+        self.assertEqual(self.d.message("a", "INBOX", 1)["attach_size"], 154 * 57 // 78)
+        self.d._q("UPDATE messages SET attach_size=NULL")
+        self.assertEqual(self.d.missing_attach_sizes("a", "INBOX", 10), [1])
+        self.assertTrue(self.s.backfill_attachments(self.A, "INBOX"))
+        self.assertEqual(self.d.message("a", "INBOX", 1)["attach_size"], 154 * 57 // 78)
+        # server strukturu nevrátí: velikost nezjistitelná (-1), ikona přílohy zůstane
+        self.d._q("UPDATE messages SET attach_size=NULL")
+        self.M.fail["uid FETCH"] = "NO"
+        self.assertTrue(self.s.backfill_attachments(self.A, "INBOX"))
+        m = self.d.message("a", "INBOX", 1)
+        self.assertEqual((m["attach_size"], m["has_attachments"]), (-1, True))
+
     def test_context_ready(self):
         self.assertFalse(self.s.context_ready("a"))
         self.full_sync()

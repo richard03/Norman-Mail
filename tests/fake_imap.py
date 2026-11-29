@@ -13,6 +13,38 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import mail  # noqa: E402
 
+
+def _q(v):
+    return "NIL" if v is None else '"' + str(v).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _plist(pairs):
+    return "(" + " ".join(f"{_q(k)} {_q(v)}" for k, v in pairs) + ")" if pairs else "NIL"
+
+
+def bodystructure(raw: bytes) -> str:
+    """BODYSTRUCTURE zprávy (RFC 3501, bez rozšíření message/rfc822) – jen pro testy."""
+    def part(m):
+        if m.is_multipart():
+            return "(" + "".join(part(p) for p in m.get_payload()) + f" {_q(m.get_content_subtype())})"
+        params = [(k, v) for k, v in m.get_params()[1:]] if m.get_params() else []
+        payload = m.get_payload()
+        size = len(payload.encode() if isinstance(payload, str) else payload)
+        disp = m.get("Content-Disposition")
+        if disp:
+            dtype = disp.split(";")[0].strip()
+            dparams = [("filename", m.get_filename())] if m.get_filename() else []
+            disp_s = f"({_q(dtype)} {_plist(dparams)})"
+        else:
+            disp_s = "NIL"
+        cid = m.get("Content-ID")
+        enc = m.get("Content-Transfer-Encoding", "7bit")
+        lines = f" {payload.count(chr(10)) + 1}" if m.get_content_maintype() == "text" else ""
+        return (f"({_q(m.get_content_maintype())} {_q(m.get_content_subtype())} {_plist(params)} {_q(cid)} NIL "
+                f"{_q(enc)} {size}{lines} NIL {disp_s})")
+    return part(email.message_from_bytes(raw, policy=policy.compat32))
+
+
 ROLE_FLAG = {"sent": "\\Sent", "trash": "\\Trash", "junk": "\\Junk", "archive": "\\Archive",
              "all": "\\All", "drafts": "\\Drafts"}
 
@@ -220,6 +252,8 @@ class FakeIMAP:
                 meta += f" RFC822.SIZE {self.size_override.get((self.selected, uid), len(raw))}"
             if "INTERNALDATE" in spec:
                 meta += f' INTERNALDATE "{m["idate"]}"'
+            if "BODYSTRUCTURE" in spec:
+                meta += " BODYSTRUCTURE " + bodystructure(raw)
             lit = None
             if "HEADER.FIELDS" in spec:
                 lit = raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"

@@ -110,6 +110,7 @@ Nastavení účtů je uložené v `%APPDATA%\Mailer\` (název složky zůstal z 
 - **Filtr** (pole v záhlaví seznamu): při psaní hned filtruje zprávy v aktuální složce z uložených zpráv, potom stejně dohledá další na serveru.
 - Procházení všech složek každého účtu s počtem nepřečtených zpráv.
 - Čtení HTML i textových zpráv a stahování příloh. Vložené obrázky (`cid:`) se zobrazí přímo ve zprávě.
+- U zprávy s přílohami ukazuje seznam (i Kontext) tag s celkovou velikostí příloh v MB (do 0,9 MB na desetiny nahoru, větší na celé MB). Velikost se zjišťuje ze struktury zprávy na serveru (IMAP BODYSTRUCTURE) bez stahování příloh; obrázky vložené do HTML se nepočítají. U zpráv stažených dřívějšími verzemi se doplní na pozadí.
 - Psaní nových zpráv, odpovědi, odpovědi všem a přeposílání včetně původních příloh. Lze přidat kopii, skrytou kopii i vlastní přílohy.
 - Odesílání z kteréhokoli účtu. Kopie odeslané zprávy se uloží do složky Odeslané.
 - Mazání zpráv (přesun do koše), označení zprávy jako nepřečtené a označení hvězdičkou.
