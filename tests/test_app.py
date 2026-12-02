@@ -305,6 +305,22 @@ class MessagesTest(AppBase):
         self.syncer.errors["b"] = "chyba"
         self.assertTrue(self.get("/api/unified")["errors"])
 
+    def test_offline_accounts_in_one_sentence(self):
+        # výpadek spojení u více účtů = jedna věta; skutečná chyba jiného účtu zvlášť
+        tr, AND = app_module.tr, app_module.tr("common.and")
+        names = {a["id"]: a["name"] for a in self.store.all()}
+        self.syncer.errors.update(a="x", b="x")
+        self.syncer.offline.update({"a", "b"})
+        self.assertEqual(self.get("/api/unified")["errors"],
+                         [tr("err.accountsOffline", count=2, accounts=f"{names['a']} {AND} {names['b']}")])
+        self.syncer.offline.discard("b")
+        self.syncer.errors["b"] = "Chyba přihlášení"
+        errors = self.get("/api/unified")["errors"]
+        self.assertEqual(errors[0], tr("err.accountsOffline", count=1, accounts=names["a"]))
+        self.assertEqual(len(errors), 2)
+        self.assertIn("Chyba přihlášení", errors[1])
+        self.assertEqual(app_module._join_names(["A", "B", "C"]), f"A, B {AND} C")
+
     def test_message_detail_from_server_then_cache(self):
         self.d._q("UPDATE messages SET seen=0 WHERE uid=?", (self.u2,))
         data = self.get(f"/api/accounts/a/messages/{self.u1}?folder=INBOX")

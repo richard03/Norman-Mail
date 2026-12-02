@@ -498,14 +498,23 @@ def unified():
                 fut.result()
             except Exception as e:
                 errors.append(f"{acc['name']}: {mail.friendly_error(e)}")
+    # účty, kde jen vypadlo spojení, jednou větou (připojí se samy); skutečné chyby po jednom
+    offline = [a["name"] for a in accounts if a["id"] in syncer.offline and a not in fresh]
+    if offline:
+        errors.append(tr("err.accountsOffline", count=len(offline), accounts=_join_names(offline)))
     for acc in accounts:
-        if acc["id"] in syncer.errors and acc not in fresh:
+        if acc["id"] in syncer.errors and acc["id"] not in syncer.offline and acc not in fresh:
             errors.append(tr("err.showingCached", account=acc["name"], error=syncer.errors[acc["id"]]))
     offset, limit = list_window(UNIFIED_PAGE_SIZE)
     version = database.version
     res = database.list_messages([a["id"] for a in accounts], "INBOX", page, limit, view, offset=offset,
                                  unread=unread_arg(), search=query_arg())
     return jsonify(messages=res["messages"], has_more=res["has_more"], errors=errors, version=version)
+
+
+def _join_names(names):
+    """„A“, „A a B“, „A, B a C“ (spojka podle jazyka)."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} {tr('common.and')} {names[-1]}"
 
 
 def _mark_seen_in_background(acc, folder, uid):

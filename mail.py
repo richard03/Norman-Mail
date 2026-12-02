@@ -179,6 +179,20 @@ def html_to_text(html: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def is_offline_error(e: Exception) -> bool:
+    """Výpadek spojení (spánek počítače, bez sítě, server spojení zavřel), ne chyba nastavení účtu.
+    Aplikace se v takovém případě připojí sama, uživatel nic řešit nemusí."""
+    if isinstance(e, imaplib.IMAP4.abort):  # „socket error: EOF“ – podtřída IMAP4.error, proto napřed
+        return True
+    if isinstance(e, imaplib.IMAP4.error):
+        return False  # odpověď serveru (přihlášení, NO/BAD)
+    if isinstance(e, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+        return True   # spojení přerušené uprostřed
+    if isinstance(e, ssl.SSLError):
+        return False  # certifikát, typ zabezpečení – podtřída OSError, proto napřed
+    return isinstance(e, OSError)  # timeout, DNS (gaierror), reset/odmítnuté spojení, síť nedostupná
+
+
 def friendly_error(e: Exception) -> str:
     if isinstance(e, (MailError, google_oauth.OAuthError)):
         return str(e)

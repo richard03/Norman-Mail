@@ -1,5 +1,6 @@
 """sync.py: synchronizace složek, pravidla, přesuny, koš, úklid kategorií, odložené zprávy (falešný IMAP)."""
 
+import imaplib
 import logging
 import os
 import sys
@@ -292,6 +293,22 @@ class OperationsTest(SyncBase):
         self.s._sync_target(self.A, "INBOX")
         self.M.fail.clear()
         self.s._sync_inbox(self.A)
+        self.assertNotIn("a", self.s.errors)
+
+    def test_offline_is_recorded_and_cleared(self):
+        with mock.patch.object(self.s, "refresh_folders", side_effect=imaplib.IMAP4.abort("socket error: EOF")):
+            self.s._sync_inbox(self.A)
+        self.assertIn("a", self.s.offline)
+        self.assertEqual(self.s.errors["a"], sync.tr("err.accountOffline"))
+        self.M.fail["status"] = "NO"  # skutečná chyba: už ne offline, konkrétní text
+        self.s._sync_inbox(self.A)
+        self.assertNotIn("a", self.s.offline)
+        self.assertNotEqual(self.s.errors["a"], sync.tr("err.accountOffline"))
+        with mock.patch.object(self.s, "refresh_folders", side_effect=TimeoutError()):
+            self.s._sync_inbox(self.A)
+        self.M.fail.clear()
+        self.s._sync_inbox(self.A)
+        self.assertNotIn("a", self.s.offline)
         self.assertNotIn("a", self.s.errors)
 
     def test_loop_one_cycle(self):

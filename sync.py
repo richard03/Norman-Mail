@@ -68,6 +68,7 @@ class SyncManager:
         self.store, self.db, self.pool = store, db, pool
         self.bayes = bayes.BayesFilter(db)
         self.errors = {}               # acc_id -> poslední chyba synchronizace
+        self.offline = set()           # acc_id účtů, kde jen vypadlo spojení (připojí se samy)
         self._wake = threading.Event()
         self._locks = {}
         self._locks_lock = threading.Lock()
@@ -155,6 +156,7 @@ class SyncManager:
             folders = self.refresh_folders(acc)
             self.sync_folder(acc, "INBOX")
             self.errors.pop(acc["id"], None)
+            self.offline.discard(acc["id"])
             return folders
         except Exception as e:
             self._error(acc, e)
@@ -197,8 +199,13 @@ class SyncManager:
             self._wake.clear()
 
     def _error(self, acc, e):
-        self.errors[acc["id"]] = mail.friendly_error(e)
-        log.warning("Synchronizace účtu %s: %s", acc["name"], self.errors[acc["id"]])
+        if mail.is_offline_error(e):  # výpadek spojení: krátký text, technický detail jen do logu
+            self.offline.add(acc["id"])
+            self.errors[acc["id"]] = tr("err.accountOffline")
+        else:
+            self.offline.discard(acc["id"])
+            self.errors[acc["id"]] = mail.friendly_error(e)
+        log.warning("Synchronizace účtu %s: %s", acc["name"], mail.friendly_error(e))
 
     def refresh_folders(self, acc):
         with self.pool.get(acc) as M:

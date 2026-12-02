@@ -93,6 +93,14 @@ class HelpersTest(unittest.TestCase):
 
 
 class FriendlyErrorTest(unittest.TestCase):
+    def test_offline_errors(self):
+        for exc in (imaplib.IMAP4.abort("socket error: EOF"), TimeoutError(), socket.timeout(),
+                    ConnectionResetError(), socket.gaierror(), ssl.SSLEOFError()):
+            self.assertTrue(mail.is_offline_error(exc), repr(exc))
+        for exc in (imaplib.IMAP4.error("b'[AUTHENTICATIONFAILED] Invalid credentials'"),
+                    ssl.SSLCertVerificationError(), mail.MailError("x"), ValueError()):
+            self.assertFalse(mail.is_offline_error(exc), repr(exc))
+
     def test_messages(self):
         cases = [
             (mail.MailError("vlastní"), "vlastní"),
