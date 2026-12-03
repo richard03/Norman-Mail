@@ -317,7 +317,7 @@ def resource(name):
     return str(base / name)
 
 
-def pin_identity(window, icon):
+def pin_identity(window):
     """Po zobrazení okna: identita pro hlavní panel (připnutá ikona pak spouští Norman Mail, ne Python)."""
     try:
         hwnd = 0
@@ -325,7 +325,7 @@ def pin_identity(window, icon):
             hwnd = int(window.native.Handle.ToInt64())
         except Exception:
             hwnd = taskbar.find_window(APP_NAME)
-        if not taskbar.apply_to_window(hwnd, icon):
+        if not taskbar.apply_to_window(hwnd):
             print("Identitu okna pro hlavní panel nelze nastavit.")
     except Exception as e:
         print("Identitu okna pro hlavní panel nelze nastavit:", e)
@@ -427,7 +427,7 @@ def main():
     window.events.before_show += restore_window  # obě události běží synchronně ve vlákně okna
     window.events.closing += save_window
     icon = resource("assets/mailer.ico")
-    window.events.shown += lambda: pin_identity(window, icon)
+    window.events.shown += lambda: pin_identity(window)
     window.events.shown += updater.cleanup  # nová verze naběhla: stará (.old) už není potřeba
     webview.start(icon=icon if os.path.exists(icon) else None, private_mode=False,
                   storage_path=str(DATA_DIR / "webview"))

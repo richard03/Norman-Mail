@@ -60,8 +60,10 @@ def relaunch_command():
     return f'"{exe}" "{main}"'
 
 
-def apply_to_window(hwnd, icon_path=None):
-    """Nastaví oknu AppUserModelID a údaje pro připnutí (příkaz, název, ikona)."""
+def apply_to_window(hwnd):
+    """Nastaví oknu AppUserModelID a údaje pro připnutí (příkaz, název, ikona).
+    Ikona musí ležet na trvalém místě: sestavená verze běží z dočasné složky _MEI…, která po zavření
+    zmizí, a Windows by si k ID aplikace zapamatovaly neplatnou cestu (prázdná ikona na hlavním panelu)."""
     if sys.platform != "win32" or not hwnd:
         return False
     ole32, shell32 = ctypes.windll.ole32, ctypes.windll.shell32
@@ -77,8 +79,9 @@ def apply_to_window(hwnd, icon_path=None):
     commit = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vtbl[7])
     release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
     values = [(PKEY_RELAUNCH_COMMAND, relaunch_command()), (PKEY_RELAUNCH_NAME, "Norman Mail")]
-    if icon_path and os.path.exists(icon_path):
-        values.append((PKEY_RELAUNCH_ICON, os.path.abspath(icon_path) + ",0"))
+    icon = launch_target()[2]
+    if os.path.exists(icon.rpartition(",")[0]):
+        values.append((PKEY_RELAUNCH_ICON, icon))
     values.append((PKEY_ID, APP_ID))  # bez ID by Windows údaje pro připnutí ignorovaly
     ok = True
     try:
