@@ -3808,11 +3808,12 @@ async function pollSync() {
     countsChanged = true;
   }
   // chyby připojení hlásí synchronizace na pozadí (vykřičník u účtu)
+  let errorsChanged = false;
   for (const a of state.accounts) {
     const err = st.errors?.[a.id] || null;
     if ((state.folderErrors[a.id] || null) !== err) {
       if (err) state.folderErrors[a.id] = err; else delete state.folderErrors[a.id];
-      countsChanged = true;
+      countsChanged = errorsChanged = true;
     }
   }
   for (const f of state.userFolders) {
@@ -3844,7 +3845,10 @@ async function pollSync() {
   if (lastNoticeId !== null) notices.filter(([id]) => id > lastNoticeId).forEach(([, text]) => toast(text, true));
   lastNoticeId = Math.max(lastNoticeId ?? 0, newest);
   // Seznam vznikl z určité verze databáze; pokud se od té doby změnila, načteme ho znovu.
-  if (!state.listLoading && state.listVersion != null && st.version !== state.listVersion && !activeQuery())
+  // Hlášky nad seznamem (účet offline, chyba přihlášení) jsou ze stejných chyb – po jejich změně (třeba po
+  // novém přihlášení ke Googlu) se obnoví, i když se v databázi nic nezměnilo.
+  if (!state.listLoading && state.listVersion != null && !activeQuery()
+      && (st.version !== state.listVersion || (errorsChanged && state.view.type === 'unified')))
     loadList({ quiet: true, keepLoaded: true });
 }
 

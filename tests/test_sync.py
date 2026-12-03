@@ -295,6 +295,16 @@ class OperationsTest(SyncBase):
         self.s._sync_inbox(self.A)
         self.assertNotIn("a", self.s.errors)
 
+    def test_error_of_old_login_is_ignored(self):
+        # synchronizace běžela se starým přihlášením, mezitím se uživatel přihlásil znovu
+        stale = {**self.A, "password": "stary-token"}
+        self.s._error(stale, mail.MailError("Přihlášení vypršelo"))
+        self.assertNotIn("a", self.s.errors)
+        self.s._error(self.A, mail.MailError("Přihlášení vypršelo"))
+        self.assertIn("a", self.s.errors)
+        self.s._error({**self.A, "id": "smazany"}, mail.MailError("x"))
+        self.assertNotIn("smazany", self.s.errors)
+
     def test_offline_is_recorded_and_cleared(self):
         with mock.patch.object(self.s, "refresh_folders", side_effect=imaplib.IMAP4.abort("socket error: EOF")):
             self.s._sync_inbox(self.A)

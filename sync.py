@@ -199,6 +199,9 @@ class SyncManager:
             self._wake.clear()
 
     def _error(self, acc, e):
+        current = self.store.get(acc["id"])
+        if current is None or current.get("password") != acc.get("password"):
+            return  # účet mezitím smazán nebo znovu přihlášen – chyba starého přihlášení už neplatí
         if mail.is_offline_error(e):  # výpadek spojení: krátký text, technický detail jen do logu
             self.offline.add(acc["id"])
             self.errors[acc["id"]] = tr("err.accountOffline")
