@@ -10,7 +10,10 @@ import os
 import sys
 from ctypes import wintypes
 
-APP_ID = "Mailer.Desktop"  # neměnit: připnuté ikony a zástupci se drží tohoto ID
+# Připnuté ikony a zástupci se drží tohoto ID – neměnit bez důvodu. Původní „Mailer.Desktop“ mají Windows
+# u starších instalací spojené s neplatnou ikonou z dočasné složky (prázdná ikona na hlavním panelu,
+# nespraví ji ani restart Průzkumníka), proto nové ID.
+APP_ID = "NormanMail.Desktop"
 
 
 class GUID(ctypes.Structure):
