@@ -640,10 +640,14 @@ const attachSizeTag = bytes => `<span class="tag" title="${esc(t('tag.attachSize
 /** Tag účtu zprávy – v seznamu zpráv z více účtů i v Kontextu. */
 const accountTag = accId => `<span class="tag">${esc(accById(accId)?.name || '')}</span>`;
 
-/** Řádek tagů pod předmětem v seznamu zpráv (vypadá stejně jako v Kontextu): účet, ve výsledcích hledání
- *  složka, kde zpráva je, a Vyřešený úkol. */
+/** Tag zařazení zprávy (Důležité, Vzít na vědomí, Nedůležité, Notifikace, ToDo) – jen u zpráv, které do pohledu
+ *  patří (doručená pošta, ToDo); jinde je místo ukazuje tag složky. */
+const viewTag = view => (unifiedTitle(view) ? `<span class="tag view">${esc(unifiedTitle(view))}</span>` : '');
+
+/** Řádek tagů pod předmětem v seznamu zpráv (vypadá stejně jako v Kontextu): zařazení, účet, ve výsledcích
+ *  hledání složka, kde zpráva je, velikost příloh a Vyřešený úkol. */
 function msgTags(m, multi, isSearch) {
-  const tags = [];
+  const tags = [viewTag(m.view)].filter(Boolean);
   if (multi) tags.push(accountTag(m.account_id));
   if (isSearch && m.folder_label) tags.push(`<span class="tag folder">${esc(m.folder_label)}</span>`);
   if (m.attach_size > 0) tags.push(attachSizeTag(m.attach_size));
@@ -1248,7 +1252,7 @@ async function addTodo(cur, btn) {
     cur.todo = true;
     if (cur.data) { cur.data.todo = true; cur.data.resolved = false; }
     const item = findListItem(cur);
-    if (item) { item.todo = true; item.resolved = false; }
+    if (item) { item.todo = true; item.resolved = false; item.view = 'todo'; }
     cur.view = 'todo';
     toast(t('todo.added'));
     if (leavesUnified(cur, 'todo')) leaveListKeepOpen(cur);
@@ -1287,7 +1291,7 @@ async function resolveInFolder(cur, btn) {
     cur.view = null;
     if (cur.data) { cur.data.todo = false; cur.data.resolved = true; }
     const item = findListItem(cur);
-    if (item) { item.todo = false; item.resolved = true; }
+    if (item) { item.todo = false; item.resolved = true; item.view = null; }
     toast(t('todo.resolvedInFolder', { folder: res.label || '' }));
     if (leavesUnified(cur, null)) leaveListKeepOpen(cur);
     else { renderList(); updateActions(); }
@@ -2149,6 +2153,7 @@ function renderContext() {
     if (m.folder_role !== 'inbox')
       tags.unshift(`<span class="tag folder ${m.folder_role === 'junk' ? 'spam' : ''}">${esc(m.folder_display)}</span>`);
     if (state.accounts.length > 1) tags.unshift(accountTag(m.account_id));
+    if (viewTag(m.view)) tags.unshift(viewTag(m.view));
     const sel = state.ctxSelected.has(keyOf(m)) ? 'selected' : '';
     return `<div class="ctx ${m.seen ? '' : 'unread'} ${m.self ? 'active' : ''} ${sel}" data-i="${i}" draggable="true" title="${esc(shownSubject(m.subject))}">
       <div class="ctx-row1"><span class="ctx-who">${esc(who)}</span>${m.has_attachments ? clipIcon() : ''}<span class="ctx-date">${fmtDate(m.date)}</span></div>
