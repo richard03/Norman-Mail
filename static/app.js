@@ -12,7 +12,7 @@ const I18N = { lang: 'en', locale: 'en-GB', texts: {}, plural: null };
 function t(key, params = {}) {
   let s = I18N.texts[key];
   if (s && typeof s === 'object') s = s[I18N.plural.select(params.count ?? 0)] ?? s.other;
-  if (typeof s !== 'string') s = key;
+  if (typeof s !== 'string') s = String(key ?? '');
   return s.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, k) => (k in params ? String(params[k]) : m));
 }
 /** Množné číslo: tn('messages.count', 5) → „5 zpráv“. */
@@ -93,7 +93,8 @@ let listToken = 0;
 // ToDo: zprávy označené k vyřízení; číslo u něj je celkový počet zpráv, ne nepřečtené.
 const UNIFIED_VIEWS = [['todo', 'view.todo'], ['important', 'view.important'], ['fyi', 'view.fyi'], ['unimportant', 'view.unimportant'],
                        ['notifications', 'view.notifications']];
-const unifiedTitle = view => t(Object.fromEntries(UNIFIED_VIEWS)[view]);
+const UNIFIED_LABELS = Object.fromEntries(UNIFIED_VIEWS);
+const unifiedTitle = view => (UNIFIED_LABELS[view] ? t(UNIFIED_LABELS[view]) : '');  // mimo pohledy (složka, Archiv) prázdné
 // Ikona přílohy (sponka) v seznamu zpráv a v Kontextu
 const clipIcon = () => `<svg class="clip" viewBox="0 0 24 24" role="img" aria-label="${esc(t('message.attachment'))}"><title>${esc(t('message.hasAttachment'))}</title>`
   + '<path d="M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>';
