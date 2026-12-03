@@ -105,6 +105,36 @@ class ApiTest(unittest.TestCase):
         self.assertIn("error", self.api.save_attachment("neni", "INBOX", self.uid, 1))
         self.assertIn("error", self.api.save_attachment("a", "INBOX", 999, 1))
 
+    def test_open_attachment(self):
+        with mock.patch.object(main, "OPEN_DIR", self.dir / "open"), mock.patch.object(main, "open_file") as op:
+            res = self.api.open_attachment("a", "INBOX", self.uid, 1)
+            self.assertTrue(res["ok"])
+            path = Path(res["path"])
+            self.assertEqual((path.name, path.read_bytes()), ("f.pdf", b"PDF1"))
+            self.assertTrue(path.is_relative_to(self.dir / "open"))
+            op.assert_called_once_with(str(path))
+            # druhé otevření stejně pojmenované přílohy: vlastní složka, nic se nepřepíše
+            self.assertNotEqual(Path(self.api.open_attachment("a", "INBOX", self.uid, 2)["path"]).parent, path.parent)
+            self.assertIn("error", self.api.open_attachment("neni", "INBOX", self.uid, 1))
+            with mock.patch.object(main.mail, "get_attachments", return_value=[("faktura.pdf .exe", "x", b"MZ")]):
+                self.assertEqual(self.api.open_attachment("a", "INBOX", self.uid, 1),
+                                 {"error": main.i18n.t("message.riskyNoOpen")})
+            self.assertEqual(op.call_count, 2)
+
+    def test_cleanup_opened(self):
+        root = self.dir / "open"
+        old, new = root / "old", root / "new"
+        for d in (old, new):
+            d.mkdir(parents=True)
+            (d / "f.pdf").write_bytes(b"x")
+        os.utime(old, (0, 0))
+        with mock.patch.object(main, "OPEN_DIR", root):
+            main.cleanup_opened()
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        with mock.patch.object(main, "OPEN_DIR", self.dir / "neni"):
+            main.cleanup_opened()  # chybějící složka nevadí
+
     def test_save_message_and_all_attachments(self):
         self.window.create_file_dialog.return_value = str(self.dir / "zprava.eml")
         self.assertTrue(self.api.save_message("a", "INBOX", self.uid, "eml")["ok"])

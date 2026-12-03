@@ -950,7 +950,6 @@ function buildFrameDoc(html, allowRemote, theme = 'light') {
 }
 
 // Přílohy, které se po otevření spustí (programy, skripty, zástupci, obrazy disků, dokumenty s makry).
-const RISKY_EXT = /\.(exe|scr|com|pif|bat|cmd|msi|msp|msix|appx|appxbundle|application|js|jse|vbs|vbe|wsf|wsh|ps1|psm1|hta|cpl|jar|reg|lnk|url|scf|chm|iso|img|vhdx?|docm|dotm|xlsm|xltm|xlam|pptm|potm|ppam)$/i;
 
 function renderReader() {
   const { data, accountId } = state.current;
@@ -958,7 +957,7 @@ function renderReader() {
   const line = (label, list) => (list && list.length
     ? `<div><span class="muted">${esc(label)}:</span> ${list.map(a => esc(a.name ? `${a.name} <${a.addr}>` : a.addr)).join(', ')}</div>` : '');
   const atts = data.attachments.map(a => {
-    const risky = RISKY_EXT.test(a.filename);
+    const risky = a.risky;  // spustitelný soubor / makra (mail.is_risky_filename): jen uložit, neotevírat
     return `<a class="chip ${risky ? 'risky' : ''}" data-index="${a.index}" href="/api/accounts/${accountId}/messages/${data.uid}/attachments/${a.index}?folder=${enc(data.folder)}"
         download="${esc(a.filename)}" ${risky ? `title="${esc(t('message.riskyAttachment'))}"` : ''}>${risky ? '⚠' : '📎'} ${esc(a.filename)} <span class="muted">${fmtSize(a.size)}</span></a>`;
   }).join('');
@@ -1044,7 +1043,9 @@ $('#messageHead').addEventListener('click', async e => {
   const chip = e.target.closest('a.chip[data-index]');
   if (!chip || !desktop() || !state.current?.data) return;
   e.preventDefault();
-  saveAttachment(state.current, +chip.dataset.index);
+  // kliknutí přílohu otevře; spustitelný soubor nebo dokument s makry jen uloží
+  if (chip.classList.contains('risky')) saveAttachment(state.current, +chip.dataset.index);
+  else openAttachment(state.current, +chip.dataset.index);
 });
 
 // ------------------------------------------------------------------ uložení zprávy a příloh (kontextové menu)
@@ -1072,6 +1073,13 @@ async function saveAttachment(cur, index) {
   if (!desktop()) return browserDownload(attachmentHref(cur, index));
   const res = await desktop().save_attachment(cur.accountId, cur.data.folder, cur.data.uid, index);
   savedToast(res, r => t('message.saved', { path: r.path }));
+}
+
+/** Otevře přílohu v programu podle typu souboru (PDF v prohlížeči apod.); vývojový server: stáhne. */
+async function openAttachment(cur, index) {
+  if (!desktop()) return browserDownload(attachmentHref(cur, index));
+  const res = await desktop().open_attachment(cur.accountId, cur.data.folder, cur.data.uid, index);
+  if (res?.error) toast(res.error, true);
 }
 
 async function saveAllAttachments(cur) {
@@ -1109,7 +1117,10 @@ $('#messageHead').addEventListener('contextmenu', e => {
   const chip = e.target.closest('a.chip[data-index]');
   if (!chip) return void openReaderMenu(e.clientX, e.clientY);
   const cur = state.current;
+  const risky = chip.classList.contains('risky');
   openContextMenu(e.clientX, e.clientY, [
+    { text: t('menu.openAttachment'), disabled: risky, title: risky ? t('message.riskyNoOpen') : '',
+      run: () => openAttachment(cur, +chip.dataset.index) },
     { text: t('menu.saveAttachment'), run: () => saveAttachment(cur, +chip.dataset.index) },
   ]);
   chip.classList.add('ctx-target');

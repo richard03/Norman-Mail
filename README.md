@@ -109,7 +109,7 @@ Nastavení účtů je uložené v `%APPDATA%\Mailer\` (název složky zůstal z 
 - **Hledání ve veškeré poště** (pole nahoře přes všechny sloupce kromě levého): hledá ve všech účtech a složkách. Hned ukáže shody v uložených zprávách (předmět, odesílatel, příjemci) i se složkou, kde zprávu najdete. Potom na serverech dohledá shody v textu zpráv a zprávy, které ještě nejsou stažené, a přidá je pod oddělovač. Smazáním textu (nebo Esc) se vrátíte, kde jste byli.
 - **Filtr** (pole v záhlaví seznamu): při psaní hned filtruje zprávy v aktuální složce z uložených zpráv, potom stejně dohledá další na serveru.
 - Procházení všech složek každého účtu s počtem nepřečtených zpráv.
-- Čtení HTML i textových zpráv a stahování příloh. Vložené obrázky (`cid:`) se zobrazí přímo ve zprávě.
+- Čtení HTML i textových zpráv. Vložené obrázky (`cid:`) se zobrazí přímo ve zprávě. **Kliknutí na přílohu ji otevře** v programu, který má Windows pro daný typ souboru nastavený (PDF třeba v prohlížeči). Stažení přes *Uložit jako* je v menu pravým tlačítkem na příloze.
 - U zprávy s přílohami ukazuje seznam (i Kontext) tag s celkovou velikostí příloh v MB (do 0,9 MB na desetiny nahoru, větší na celé MB). Velikost se zjišťuje ze struktury zprávy na serveru (IMAP BODYSTRUCTURE) bez stahování příloh; obrázky vložené do HTML se nepočítají. U zpráv stažených dřívějšími verzemi se doplní na pozadí.
 - Psaní nových zpráv, odpovědi, odpovědi všem a přeposílání včetně původních příloh. Lze přidat kopii, skrytou kopii i vlastní přílohy.
 - Odesílání z kteréhokoli účtu. Kopie odeslané zprávy se uloží do složky Odeslané.
@@ -125,7 +125,7 @@ Nastavení účtů je uložené v `%APPDATA%\Mailer\` (název složky zůstal z 
 - Uložené heslo se posílá jen na server a pod jménem, pro které bylo zadané. Když v nastavení účtu změníte server, port, zabezpečení nebo uživatelské jméno, je potřeba heslo zadat znovu. U účtů přihlášených přes Google jsou servery a adresa pevně dané (Gmail) a z formuláře se měnit nedají.
 - Lokální server naslouchá pouze na `127.0.0.1` a odmítá cizí hlavičky Host a Origin (ochrana proti CSRF a DNS rebindingu).
 - HTML zprávy se zobrazují v izolovaném rámci (iframe) s atributem sandbox, takže se v nich nespustí žádné skripty. Vzdálené obrázky jsou ve výchozím stavu zablokované, protože slouží ke sledování otevření zprávy. Lze je povolit tlačítkem.
-- Přílohy se vždy stahují jako soubor, nikdy se neotevírají v rámci aplikace.
+- Přílohy se nikdy neotevírají v rámci aplikace. Při otevření se kopie uloží do dočasné složky (`%TEMP%\NormanMail\open`, starší kopie se smažou při dalším spuštění) se značkou „staženo z internetu“ (Mark of the Web), takže Office dokument otevře v chráněném zobrazení. Spustitelné soubory a dokumenty s makry (`.exe`, `.js`, `.lnk`, `.docm`…) jsou označené ⚠ a aplikace je sama neotevře. Jdou jen stáhnout.
 - Aktualizace jsou podepsané (Ed25519, `ed25519.py` podle RFC 8032). Veřejný klíč je zabudovaný v aplikaci, soukromý má jen vývojář, takže ani převzatý účet na GitHubu nemůže uživatelům podstrčit cizí program. Stažený exe musí sedět na velikost a SHA-256 z podepsaného `latest.json`, a aplikace nikdy nepřejde na starší verzi.
 
 ## Gmail – přihlášení přes Google (OAuth)

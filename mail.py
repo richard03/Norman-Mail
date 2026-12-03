@@ -548,6 +548,16 @@ INVISIBLE_RE = re.compile("[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\
 UNSAFE_NAME_RE = re.compile(r'[\\/:*?"<>|]')  # znaky, které Windows v názvu souboru nedovolí
 
 
+# Spustitelné soubory a dokumenty s makry: v rozhraní s varováním, aplikace je sama neotevře (jen uložit).
+RISKY_EXT_RE = re.compile(r"\.(exe|scr|com|pif|bat|cmd|msi|msp|msix|appx|appxbundle|application|js|jse|vbs|vbe|wsf|wsh|"
+                          r"ps1|psm1|hta|cpl|jar|reg|lnk|url|scf|chm|iso|img|vhdx?|docm|dotm|xlsm|xltm|xlam|pptm|potm|"
+                          r"ppam|msc|xll|gadget|appref-ms|settingcontent-ms|website|wsc|sct|shs|jnlp|diagcab)$", re.I)
+
+
+def is_risky_filename(name) -> bool:
+    return bool(RISKY_EXT_RE.search(clean_filename(name)))
+
+
 def clean_filename(name, fallback="priloha") -> str:
     """Název přílohy pro zobrazení a uložení: bez neviditelných znaků, cest a shluků mezer
     (dlouhé mezery před „.exe“ by příponu odsunuly z dohledu)."""
@@ -603,8 +613,9 @@ def parse_message(raw: bytes, uid, folder, flags, size=None) -> dict:
         filename = _filename(part)
         if filename or part.get_content_disposition() == "attachment" or part.get_content_maintype() != "text":
             payload = part.get_payload(decode=True) or b""
-            attachments.append({"index": idx, "filename": clean_filename(dec(filename) if filename else "", f"priloha-{idx}"),
-                                "content_type": ctype, "size": len(payload)})
+            name = clean_filename(dec(filename) if filename else "", f"priloha-{idx}")
+            attachments.append({"index": idx, "filename": name, "content_type": ctype, "size": len(payload),
+                                "risky": is_risky_filename(name)})
 
     if html:
         # hrubé předčištění; skutečná sanitizace HTML je v rozhraní (buildFrameDoc v app.js – parser prohlížeče)

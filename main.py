@@ -6,7 +6,12 @@ ani jiný uživatel počítače se tak k aplikaci nepřipojí. Jen při přihlá
 server pro návrat z prohlížeče (app.OAuthListener)."""
 
 import os
+import secrets
+import shutil
 import sys
+import tempfile
+import threading
+import time
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
@@ -179,6 +184,30 @@ def mark_from_internet(path):
         pass
 
 
+OPEN_DIR = Path(tempfile.gettempdir()) / "NormanMail" / "open"  # přílohy otevřené v jiném programu
+OPEN_KEEP = 24 * 3600  # starší se smažou při dalším spuštění (program je mezitím může mít otevřené)
+
+
+def cleanup_opened(max_age=OPEN_KEEP):
+    """Smaže dočasné kopie příloh otevřených dřív než před max_age sekundami."""
+    try:
+        dirs = list(OPEN_DIR.iterdir())
+    except OSError:
+        return
+    now = time.time()
+    for d in dirs:
+        try:
+            if now - d.stat().st_mtime > max_age:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def open_file(path):
+    """Otevře soubor v programu, který má Windows pro daný typ nastavený (PDF třeba v prohlížeči)."""
+    os.startfile(path)  # noqa: S606 – jen kopie přílohy s ověřenou příponou (Api.open_attachment)
+
+
 def free_path(path: Path) -> Path:
     """Cesta, která ještě neexistuje: „soubor.pdf“, jinak „soubor (2).pdf“, „soubor (3).pdf“…"""
     n = 1
@@ -204,13 +233,37 @@ class Api:
         data = r.get_json(silent=True)
         return {"status": r.status_code, "data": data}
 
+    @staticmethod
+    def _attachment(acc_id, folder, uid, index):
+        """(název, data) přílohy ze serveru; účet musí existovat."""
+        acc = server_app.store.get(acc_id)
+        if acc is None:
+            raise mail.MailError(i18n.t("err.accountMissing"))
+        with server_app.pool.get(acc) as M:
+            (filename, _ctype, data), = mail.get_attachments(M, folder, int(uid), [int(index)])
+        return filename, data
+
+    def open_attachment(self, acc_id, folder, uid, index):
+        """Otevře přílohu v programu podle typu souboru: kopie do dočasné složky se značkou Mark of the Web
+        (Office ji otevře v chráněném zobrazení). Spustitelné soubory a dokumenty s makry neotevírá."""
+        try:
+            filename, data = self._attachment(acc_id, folder, uid, index)
+            name = mail.clean_filename(filename)
+            if mail.is_risky_filename(name):
+                return {"error": i18n.t("message.riskyNoOpen")}
+            target = OPEN_DIR / secrets.token_hex(8)  # vlastní složka: stejné názvy příloh se nepřepíšou
+            target.mkdir(parents=True)
+            path = target / name
+            path.write_bytes(data)
+            mark_from_internet(path)
+            open_file(str(path))
+            return {"ok": True, "path": str(path)}
+        except Exception as e:
+            return {"error": mail.friendly_error(e)}
+
     def save_attachment(self, acc_id, folder, uid, index):
         try:
-            acc = server_app.store.get(acc_id)
-            if acc is None:
-                return {"error": i18n.t("err.accountMissing")}
-            with server_app.pool.get(acc) as M:
-                (filename, _ctype, data), = mail.get_attachments(M, folder, int(uid), [int(index)])
+            filename, data = self._attachment(acc_id, folder, uid, index)
             path = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=filename)
             if not path:
                 return {"ok": False}
@@ -355,6 +408,7 @@ def main():
     if not require_webview2():
         return
     instance.cleanup_in_background()
+    threading.Thread(target=cleanup_opened, name="cleanup-opened", daemon=True).start()
     taskbar.set_process_app_id()
     server_app.EMBEDDED = True
     server_app.start_background()

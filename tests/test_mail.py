@@ -92,6 +92,14 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(mail.thread_refs(h), ["<b@x>", "<a@x>"])
 
 
+class RiskyFilenameTest(unittest.TestCase):
+    def test_risky(self):
+        for name in ("setup.exe", "FAKTURA.PDF.EXE", "faktura.pdf‮.exe", "a.docm", "zkratka.lnk", "x.appref-ms"):
+            self.assertTrue(mail.is_risky_filename(name), name)
+        for name in ("faktura.pdf", "foto.jpg", "smlouva.docx", "exe", "archiv.zip"):
+            self.assertFalse(mail.is_risky_filename(name), name)
+
+
 class FriendlyErrorTest(unittest.TestCase):
     def test_offline_errors(self):
         for exc in (imaplib.IMAP4.abort("socket error: EOF"), TimeoutError(), socket.timeout(),
