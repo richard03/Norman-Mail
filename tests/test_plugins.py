@@ -233,6 +233,45 @@ class StartupTest(PluginTestCase):
         item = plugins.info("en")["plugins"][0]
         self.assertEqual((item["enabled"], item["note"]), (False, "crashed"))
 
+    def test_forged_bytecode_is_never_loaded(self):
+        """Podvržený .pyc (v __pycache__ se stejnou hlavičkou, nebo samostatný bez .py) nesmí obejít otisk."""
+        import importlib.util
+        import py_compile
+        import struct
+        folder = self.make_plugin("forged", code="from . import helper\ndef setup(ctx):\n    ctx.set_status('original')\n")
+        (folder / "helper.py").write_text("X = 1\n")
+        plugins.set_enabled("forged", True)
+        evil = self.root / "evil.py"
+        evil.write_text("def setup(ctx):\n    ctx.set_status('forged')\n")
+        src = folder / "plugin.py"
+        cache = importlib.util.cache_from_source(str(src))
+        py_compile.compile(str(evil), cfile=cache)
+        data = bytearray(Path(cache).read_bytes())
+        st = src.stat()
+        data[8:16] = struct.pack("<II", int(st.st_mtime) & 0xFFFFFFFF, st.st_size & 0xFFFFFFFF)
+        Path(cache).write_bytes(bytes(data))
+        plugins.startup(safe_mode=False)
+        self.assertEqual(plugins._plugins["forged"].status, ("original", "info"))
+        # samostatný .pyc místo helper.py: změní otisk, a i s DEV režimem se nenačte
+        (folder / "helper.py").unlink()
+        py_compile.compile(str(evil), cfile=str(folder / "helper.pyc"))
+        self._stop_plugins()
+        plugins.startup(safe_mode=False)
+        self.assertEqual(plugins._plugins["forged"].state, "changed")
+        with mock.patch.dict(os.environ, {"NORMANMAIL_PLUGIN_DEV": "1"}):
+            plugins.startup(safe_mode=False)
+        self.assertEqual(plugins._plugins["forged"].state, "error")
+        self.assertIn("cannot import name 'helper'", plugins._plugins["forged"].error)
+
+    def test_symlinks_are_rejected(self):
+        folder = self.make_plugin("linked")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (folder / "lib").symlink_to(outside, target_is_directory=True)
+        self.assertEqual(plugins.discover()["linked"].state, "invalid")
+        with self.assertRaises(plugins.PluginError):
+            plugins.set_enabled("linked", True)
+
     def test_relative_imports_inside_plugin(self):
         folder = self.make_plugin("pkg", code="from .helper import VALUE\ndef setup(ctx):\n    ctx.set_status(VALUE)\n")
         (folder / "helper.py").write_text("VALUE = 'from helper'\n")

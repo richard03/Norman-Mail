@@ -40,8 +40,10 @@ Obsah:
 
 **Otisk pluginu:** při povolení si aplikace uloží otisk (SHA-256) všech souborů pluginu. Když se soubory později
 změní (nová verze, nebo je změnil jiný program), plugin se **nenačte** a Nastavení ukáže *soubory pluginu se od
-povolení změnily*. Tlačítkem **Povolit novou verzi** novou verzi schválíte. Do otisku se nepočítají
-`__pycache__`, soubory `.pyc` a skryté soubory a složky (`.git`, `.DS_Store`).
+povolení změnily*. Tlačítkem **Povolit novou verzi** novou verzi schválíte. Do otisku se nepočítají jen
+`__pycache__` a skryté soubory a složky (`.git`, `.DS_Store`). Kód pluginu se vždy načítá ze zdrojových
+souborů `.py`, které v otisku jsou: `__pycache__` aplikace u pluginů nečte ani nezapisuje a samostatné soubory
+`.pyc` neimportuje. Symbolické odkazy uvnitř pluginu nejsou povolené (plugin je pak `invalid`).
 
 **Vypnutí a odstranění:** zrušte zaškrtnutí a restartujte aplikaci. Pak můžete složku pluginu smazat. Jeho data
 zůstanou v `plugin-data/<id>` a nastavení v `plugins.json`. Smažte je ručně, pokud je už nechcete.
@@ -71,7 +73,7 @@ a plugin jde znovu povolit.
 | `error` | načtení nebo `setup` selhalo, nebo nedoběhlo včas (chyba je vidět v Nastavení i v logu) |
 | `changed` | soubory se od povolení změnily, je potřeba povolit novou verzi |
 | `incompatible` | plugin potřebuje novější rozhraní (`api`) nebo novější aplikaci (`min_app_version`) |
-| `invalid` | chybný `plugin.json` nebo chybí `plugin.py` |
+| `invalid` | chybný `plugin.json`, chybí `plugin.py`, nebo plugin obsahuje symbolický odkaz |
 | `safe_mode` | nenačten, protože aplikace běží v nouzovém režimu |
 | `removed` | složka pluginu od spuštění zmizela |
 
@@ -511,7 +513,8 @@ Na co pamatovat:
 - Sestavená aplikace běží s optimalizací `-OO`: **`assert` se neprovádí a docstringy nejsou k dispozici**.
   Kontroly pište jako `if …: raise …`.
 - Sestavená aplikace nemá konzoli. Výstup `print` se ztratí, používejte `ctx.log`.
-- Za běhu se do složky pluginu může zapsat `__pycache__`. Do otisku se nepočítá.
+- Moduly pluginu se při každém spuštění kompilují ze zdrojových souborů (žádný `__pycache__`). Distribuujte
+  plugin jako `.py`, samostatné `.pyc` se neimportují.
 
 ### Vývoj pluginu
 

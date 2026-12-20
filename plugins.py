@@ -17,6 +17,7 @@ pluginu se zachytí a ukážou v Nastavení, aplikace kvůli nim nespadne. Popis
 docs/plugins.md. Nouzový režim bez pluginů: parametr --safe-mode nebo proměnná NORMANMAIL_SAFE_MODE=1."""
 
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import logging
@@ -136,14 +137,27 @@ def localize(value, lang=None) -> str:
     return "" if value is None else str(value)
 
 
+def _plugin_files(folder: Path) -> list:
+    """Soubory pluginu pro otisk: všechny kromě __pycache__ (plugin se z něj nikdy nenačítá, viz _SourceLoader)
+    a skrytých souborů a složek (.git, .DS_Store – Python z nich importovat nejde). Symbolické odkazy nejsou
+    povolené: soubory, na které ukazují, by se mohly měnit mimo otisk."""
+    if folder.is_symlink():
+        raise PluginError("the plugin folder must not be a symbolic link")
+    files = []
+    for root, dirs, names in os.walk(folder):
+        for name in dirs + names:
+            if os.path.islink(os.path.join(root, name)):
+                raise PluginError(f"symbolic links are not allowed ({Path(root, name).relative_to(folder).as_posix()})")
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+        files += [Path(root, n) for n in names if not n.startswith(".")]
+    return sorted(files)
+
+
 def fingerprint(folder: Path) -> str:
-    """Otisk všech souborů pluginu (bez __pycache__, .pyc a skrytých souborů, např. .git, .DS_Store)."""
+    """Otisk všech souborů pluginu (viz _plugin_files), vč. případných .pyc mimo __pycache__."""
     h = hashlib.sha256()
-    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
-        rel = path.relative_to(folder)
-        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts) or path.suffix == ".pyc":
-            continue
-        h.update(rel.as_posix().encode("utf-8") + b"\0")
+    for path in _plugin_files(folder):
+        h.update(path.relative_to(folder).as_posix().encode("utf-8") + b"\0")
         h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
 
@@ -211,6 +225,7 @@ def read_manifest(folder: Path) -> dict:
         _check_text(a.get("label", a["id"]), f"actions.{a['id']}.label")
     if not (folder / ENTRY).is_file():
         raise PluginError(f"{ENTRY} is missing")
+    _plugin_files(folder)  # symbolické odkazy
     return m
 
 
@@ -744,17 +759,63 @@ def discover() -> dict:
     return found
 
 
+class _SourceLoader(importlib.machinery.SourceFileLoader):
+    """Kód pluginu vždy ze zdrojového souboru, který je v otisku: nečte ani nezapisuje __pycache__
+    (podvržený .pyc se stejnou hlavičkou by Python jinak načetl místo schváleného zdroje)."""
+
+    def get_code(self, fullname):
+        return compile(self.get_data(self.path), self.path, "exec", dont_inherit=True)
+
+    def set_data(self, *args, **kwargs):
+        pass
+
+
+class _PluginFinder:
+    """Importy uvnitř pluginu (from . import helper): jen soubory .py a zkompilovaná rozšíření ze složky
+    pluginu – nikdy samostatné .pyc ani __pycache__. Co tam není, skončí ModuleNotFoundError (jinak by modul
+    hledal běžný import a ten .pyc bez zdroje načíst umí)."""
+
+    def __init__(self, prefix, folder: Path):
+        self.prefix, self.folder = prefix, folder
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != self.prefix and not fullname.startswith(self.prefix + "."):
+            return None
+        parts = fullname.split(".")[1:]
+        base = self.folder.joinpath(*parts) if parts else self.folder
+        if not parts:
+            init, search = self.folder / ENTRY, [str(self.folder)]
+        elif (base / "__init__.py").is_file():
+            init, search = base / "__init__.py", [str(base)]
+        elif base.with_name(base.name + ".py").is_file():
+            init, search = base.with_name(base.name + ".py"), None
+        else:
+            for suffix in importlib.machinery.EXTENSION_SUFFIXES:  # .pyd / .so (jsou v otisku)
+                ext = base.with_name(base.name + suffix)
+                if ext.is_file():
+                    return importlib.util.spec_from_file_location(
+                        fullname, ext, loader=importlib.machinery.ExtensionFileLoader(fullname, str(ext)))
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return importlib.util.spec_from_file_location(fullname, init, loader=_SourceLoader(fullname, str(init)),
+                                                      submodule_search_locations=search)
+
+
 def _load_module(p: Plugin):
-    """plugin.py jako balíček (relativní importy dalších souborů pluginu fungují)."""
+    """plugin.py jako balíček (relativní importy dalších souborů pluginu fungují), jen ze zdrojových souborů."""
     name = f"normanmail_plugin_{p.id.replace('-', '_')}"
-    spec = importlib.util.spec_from_file_location(name, p.folder / ENTRY,
-                                                  submodule_search_locations=[str(p.folder)])
+    for mod in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
+        del sys.modules[mod]  # opakované načtení (testy): nic ze starší verze pluginu
+    sys.meta_path[:] = [f for f in sys.meta_path if not (isinstance(f, _PluginFinder) and f.prefix == name)]
+    finder = _PluginFinder(name, p.folder)
+    sys.meta_path.insert(0, finder)
+    spec = finder.find_spec(name)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     try:
         spec.loader.exec_module(module)
     except BaseException:
         sys.modules.pop(name, None)
+        sys.meta_path.remove(finder)
         raise
     return module
 
