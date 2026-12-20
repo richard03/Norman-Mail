@@ -114,7 +114,9 @@ class DataDirTest(unittest.TestCase):
             if sys.platform == "darwin":
                 self.assertEqual(store._data_dir(), appdata / "Library" / "Application Support" / "NormanMail")
                 return
-            self.assertEqual(store._data_dir(), appdata / "Mailer")
+            self.assertEqual(store._data_dir(), appdata / "NormanMail")  # nová instalace
+            (appdata / "Mailer").mkdir()
+            self.assertEqual(store._data_dir(), appdata / "Mailer")  # stávající instalace (do verze 1.1.0)
 
     def test_portable_next_to_app_bundle(self):
         """macOS: portable.txt leží vedle NormanMail.app, ne uvnitř balíčku."""

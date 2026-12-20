@@ -2,7 +2,7 @@
 
 V aplikaci je zabudovaná jen angličtina (static/i18n/en.yaml), aktualizuje se s ní. Ostatní jazyky
 (i oficiální čeština, v repozitáři languages/cs.yaml a jako soubor u každého vydání) jsou soubory
-<kód>.yaml v podsložce languages ve složce dat (%APPDATA%\\Mailer\\languages, v portable režimu
+<kód>.yaml v podsložce languages ve složce dat (%APPDATA%\\NormanMail\\languages, u starších instalací %APPDATA%\\Mailer\\languages, v portable režimu
 languages vedle programu). Oficiální překlady stahuje a s aktualizací aplikace slučuje langupdate.py.
 Chybějící texty se doplní anglicky.
 

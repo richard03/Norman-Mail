@@ -81,7 +81,9 @@ def _data_dir() -> Path:
     if sys.platform == "darwin":  # verze pro macOS je nová, starý název Mailer nepotřebuje
         target = Path.home() / "Library" / "Application Support" / "NormanMail"
     else:
-        target = Path(os.environ.get("APPDATA") or Path.home()) / "Mailer"  # původní název aplikace, neměnit
+        appdata = Path(os.environ.get("APPDATA") or Path.home())
+        old = appdata / "Mailer"  # do verze 1.1.0 (původní název aplikace): stávající instalace ji používají dál
+        target = old if old.exists() else appdata / "NormanMail"
     legacy = Path(__file__).resolve().parent / "data"  # dřívější umístění vedle zdrojáků
     if not target.exists() and legacy.is_dir():
         shutil.copytree(legacy, target)

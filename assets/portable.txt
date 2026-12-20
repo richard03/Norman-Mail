@@ -7,4 +7,4 @@ můžete nosit třeba na flash disku.
 Hesla a přihlašovací tokeny se z bezpečnostních důvodů ukládají do Správce pověření Windows na
 konkrétním počítači. Na jiném počítači proto bude potřeba hesla k účtům zadat znovu.
 
-Když tento soubor smažete, Norman Mail se chová jako nainstalovaná verze (data v %APPDATA%\Mailer).
+Když tento soubor smažete, Norman Mail se chová jako nainstalovaná verze (data v %APPDATA%\NormanMail, u starších instalací v %APPDATA%\Mailer).

@@ -4,7 +4,7 @@ Jednoduchý desktopový emailový klient pro Windows, který obslouží více ú
 
 ## Spuštění
 
-**Pro Windows bez Pythonu** (Windows 10/11, 64bit): celá aplikace je jediný soubor `NormanMail.exe` (asi 12 MB, obsahuje vše potřebné včetně Pythonu). Nic se neinstaluje: uložte ho kamkoli a spusťte. Zástupce v nabídce Start nebo na ploše vytvoříte v **Nastavení → O aplikaci**. Data jsou v `%APPDATA%\Mailer`, hesla ve Správci pověření Windows. Aplikaci odstraníte smazáním souboru (a zástupců).
+**Pro Windows bez Pythonu** (Windows 10/11, 64bit): celá aplikace je jediný soubor `NormanMail.exe` (asi 12 MB, obsahuje vše potřebné včetně Pythonu). Nic se neinstaluje: uložte ho kamkoli a spusťte. Zástupce v nabídce Start nebo na ploše vytvoříte v **Nastavení → O aplikaci**. Data jsou v `%APPDATA%\NormanMail` (instalace z doby do verze 1.1.0 dál používají `%APPDATA%\Mailer`), hesla ve Správci pověření Windows. Aplikaci odstraníte smazáním souboru (a zástupců).
 - **Portable režim:** když vedle `NormanMail.exe` položíte soubor `portable.txt` (je v `assets\`), ukládá aplikace všechna data přímo do složky, ve které leží (verze do 1.0.2 je měly v podsložce `data`, při prvním spuštění se přesunou), např. na flash disku. Hesla jsou z bezpečnostních důvodů ve Správci pověření Windows daného počítače, takže na jiném počítači je zadáte znovu.
 - Při každém spuštění se aplikace nejdřív rozbalí do dočasné složky (`%TEMP%\_MEI…`), což zabere asi 2 s. Úplně první spuštění trvá déle (kontrola antivirem, příprava WebView2). Dočasné složky, které zůstanou po pádu, aplikace při dalším spuštění sama uklidí.
 - Běží vždy jen jedna instance. Druhé spuštění jen přenese okno běžící aplikace do popředí.
@@ -35,8 +35,6 @@ Funkčně stejná aplikace jako pro Windows, jen s macOS protějšky systémový
 
 **Vývojový server** (rozhraní v prohlížeči, jen pro ladění): `.venv\Scripts\python tools\dev_server.py` otevře <http://127.0.0.1:8765/>. Není součástí `NormanMail.exe`. Dokud běží, může se k němu připojit kterýkoli program na počítači, proto ho nepouštějte mimo vývoj.
 
-**Vývojový server** (rozhraní v prohlížeči, jen pro ladění): `.venv\Scripts\python tools\dev_server.py` otevře <http://127.0.0.1:8765/>. Není součástí `NormanMail.exe`. Dokud běží, může se k němu připojit kterýkoli program na počítači, proto ho nepouštějte mimo vývoj.
-
 ### Jak to funguje
 
 `main.py` zobrazí rozhraní v nativním okně přes **Edge WebView2** (knihovna pywebview). **Aplikace neotevírá žádný síťový port:** stránka se načítá přímo ze souborů (virtuální doména WebView2 `https://mailer-app.example/`) a rozhraní volá Python přes most pywebview uvnitř procesu. Jiný program ani jiný uživatel počítače se k ní tedy nepřipojí. Jedinou výjimkou je přihlášení přes Google: na dobu přihlášení se na `127.0.0.1` spustí dočasný server, který přijímá jen návrat z prohlížeče (`/oauth/callback`) a hned potom se vypne. WebView2 je součástí Windows 10 a 11. Odkazy z e-mailů a přihlášení přes Google se otevírají ve vašem výchozím prohlížeči. Povolené jsou jen odkazy `http`, `https` a `mailto`. Přílohy se ukládají přes systémový dialog *Uložit jako*. Vestavěná ochrana WebView2 před sledováním je vypnutá, protože blokovala obrázky v newsletterech i po kliknutí na *Zobrazit obrázky*. Vzdálený obsah zpráv blokuje sama aplikace, dokud ho nepovolíte. HTML zprávy se před zobrazením vyčistí stejným parserem, který ho vykreslí: odstraní se značky `link`, `meta`, `base`, `script`, `iframe`, `object` apod., formuláře a atributy `on…` a `ping`, a v rámci zprávy jsou vypnuté předběžné dotazy DNS. Zpráva tak nemůže prozradit, že jste ji otevřeli, ani přes DNS nebo přesměrování.
@@ -45,7 +43,7 @@ Funkčně stejná aplikace jako pro Windows, jen s macOS protějšky systémový
 
 ### Lokální databáze (cache)
 
-Norman Mail si drží vlastní databázi metadat zpráv v souboru `%APPDATA%\Mailer\mailer.db` (SQLite):
+Norman Mail si drží vlastní databázi metadat zpráv v souboru `mailer.db` ve složce dat (`%APPDATA%\NormanMail`, u starších instalací `%APPDATA%\Mailer`; SQLite):
 
 - **Seznamy zpráv se zobrazují okamžitě z databáze.** Synchronizace na pozadí (vlastní IMAP spojení, každou minutu a po každé akci) ze serveru jen doplňuje rozdíly: nové zprávy, smazané zprávy a změny příznaků provedené v jiných klientech. Nejdřív se synchronizuje doručená pošta všech účtů, potom ostatní složky. Historie velkých složek se dohrává po dávkách od nejnovějších zpráv. Když vypadne spojení (spánek počítače, bez sítě), nad seznamem se ukáže jedna věta, např. „Účty GMail a Prokoho jsou offline, snažím se navázat spojení.“, a aplikace se připojí sama. Konkrétní chyby (špatné heslo, port, certifikát) se dál hlásí u každého účtu zvlášť.
 - **Otevřené zprávy** (včetně příloh) se uloží celé, takže se podruhé otevřou bez stahování a jdou přečíst i offline. Výjimkou jsou zprávy větší než 25 MB.
@@ -114,7 +112,7 @@ Databázi lze kdykoli smazat (při zavřené aplikaci). Při dalším spuštěn�
 
 ### Kde jsou data
 
-Nastavení účtů je uložené v `%APPDATA%\Mailer\` (název složky zůstal z doby, kdy se aplikace jmenovala Mailer), hesla a tokeny ve Správci pověření Windows. Nastavení ze starší verze (složka `data\` vedle zdrojových kódů) se při prvním spuštění zkopíruje automaticky.
+Nastavení účtů je uložené v `%APPDATA%\NormanMail\` (instalace z doby do verze 1.1.0, kdy se aplikace jmenovala Mailer, dál používají `%APPDATA%\Mailer\`; aplikace ji nepřejmenovává), hesla a tokeny ve Správci pověření Windows. Nastavení ze starší verze (složka `data\` vedle zdrojových kódů) se při prvním spuštění zkopíruje automaticky.
 
 ## Co umí
 
@@ -150,7 +148,7 @@ Gmail se připojí bez hesla tlačítkem **Přihlásit přes Google**: v prohlí
 
 **Pro vývojáře:** OAuth klient aplikace (Client ID a Client Secret) není v repozitáři. Leží v `%USERPROFILE%\.normanmail\google_client.json` (jiné umístění: proměnná `NORMANMAIL_GOOGLE_CLIENT`) a `NormanMail.spec` ho při sestavení přibalí do exe. Při spuštění ze zdrojáků se použije přímo tento soubor. `tools/release.py` bez něj vydání odmítne. Stačí do souboru uložit JSON stažený z Google Cloud Console (Credentials → OAuth client typu **Desktop app** → Download JSON). U desktopových aplikací Google Client Secret za tajný nepovažuje, bezpečnost přihlášení zajišťuje PKCE. Nastavení projektu v Google Cloud (stav In production bez ověření, limit 100 uživatelů) a postup pozdějšího ověření jsou v [docs/google-verification.md](docs/google-verification.md).
 
-Sestavení bez vestavěného klienta se při prvním přihlášení zeptá na Client ID a Client Secret vlastního klienta a uloží je do `%APPDATA%\Mailer\google_client.json`. Ten má vždy přednost před vestavěným klientem (tokeny vydané pro jednoho klienta s jiným obnovit nejdou). Vlastního klienta si vytvoříte v <https://console.cloud.google.com/>: nový projekt, zapnout **Gmail API**, OAuth consent screen typu **External** (svou adresu přidejte mezi testery) a OAuth client ID typu **Desktop app**. Dokud je takový projekt ve stavu **Testing**, přihlášení vyprší po 7 dnech.
+Sestavení bez vestavěného klienta se při prvním přihlášení zeptá na Client ID a Client Secret vlastního klienta a uloží je do `google_client.json` ve složce dat. Ten má vždy přednost před vestavěným klientem (tokeny vydané pro jednoho klienta s jiným obnovit nejdou). Vlastního klienta si vytvoříte v <https://console.cloud.google.com/>: nový projekt, zapnout **Gmail API**, OAuth consent screen typu **External** (svou adresu přidejte mezi testery) a OAuth client ID typu **Desktop app**. Dokud je takový projekt ve stavu **Testing**, přihlášení vyprší po 7 dnech.
 
 Přihlášení můžete kdykoli zrušit na <https://myaccount.google.com/permissions>.
 
@@ -166,7 +164,7 @@ V `NormanMail.exe` je zabudovaná jen angličtina (základní jazyk), která se 
 
 **Vlastní jazyk bez nového sestavení:** z [vydání na GitHubu](https://github.com/richard03/Norman-Mail/releases/latest) si stáhněte `translation-template.yaml` (celá angličtina) a uložte ho do složky s jazyky (**Nastavení → O aplikaci → Otevřít složku s jazyky**, tedy podsložka `languages` datové složky) pod kódem jazyka (např. `de.yaml`), v oddílu `meta` změňte `language` a `name` a přeložte texty. Aplikace soubor najde při příštím otevření Nastavení a nabídne ho ve výběru jazyků. Nepřeložené texty zůstanou anglicky (Nastavení ukáže, kolik jich chybí). Soubor `en.yaml` přepíše jen ty anglické texty, které obsahuje.
 
-Soubory s jazyky se hledají jen v podsložce `languages` datové složky aplikace (`%APPDATA%\Mailer\languages`, v portable režimu `languages` vedle programu), takže lokální data i překlady jsou vždy pohromadě. Cestu k datové složce ukazuje **Nastavení → O aplikaci**. Soubory začínající podtržítkem se přeskakují.
+Soubory s jazyky se hledají jen v podsložce `languages` datové složky aplikace (`%APPDATA%\NormanMail\languages`, u starších instalací `%APPDATA%\Mailer\languages`, v portable režimu `languages` vedle programu), takže lokální data i překlady jsou vždy pohromadě. Cestu k datové složce ukazuje **Nastavení → O aplikaci**. Soubory začínající podtržítkem se přeskakují.
 
 Formát je zjednodušený YAML, který zná jen texty, takže `no`, `yes` ani čísla se nepřevádějí:
 

@@ -82,7 +82,7 @@ Po schválení scopes pošle Google e-mail s pokyny. Audit (Tier 2) provede labo
 
 - **Kde jsou tokeny:** obnovovací token ve Správci pověření Windows (`keyring`), přístupové tokeny jen v paměti.
 - **Šifrování přenosu:** IMAP a SMTP přes TLS (`imap.gmail.com:993`, `smtp.gmail.com:465`), OAuth přes HTTPS.
-- **Data v klidu:** kopie zpráv jsou v lokální databázi SQLite v datové složce uživatele (`%APPDATA%\Mailer`). Ta je chráněná oprávněními profilu Windows, ale šifrovaná není. Na tohle se laboratoř může ptát.
+- **Data v klidu:** kopie zpráv jsou v lokální databázi SQLite v datové složce uživatele (`%APPDATA%\NormanMail`, u instalací do verze 1.1.0 `%APPDATA%\Mailer`). Ta je chráněná oprávněními profilu Windows, ale šifrovaná není. Na tohle se laboratoř může ptát.
 - **Lokální server:** jen během přihlášení, na náhodném portu `127.0.0.1`, přijímá jen `GET /oauth/callback` s platným `state`.
 - **Aktualizace:** podepsané Ed25519, ověřené před instalací.
 - **Smazání dat:** odebrání účtu smaže zprávy i token, celá data se smažou odstraněním datové složky.
