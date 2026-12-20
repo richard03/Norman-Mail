@@ -1681,8 +1681,10 @@ $('#actions').addEventListener('click', e => {
 });
 
 // Klávesa Delete smaže zobrazenou zprávu – ale ne při psaní (dialogy, textová pole).
+// Klávesnice Macu klávesu Delete (vpřed) nemají: tam maže i Backspace (na klávesnici „delete“).
+const IS_MAC = /Mac/.test(navigator.platform);
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Delete' || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+  if (!(e.key === 'Delete' || (IS_MAC && e.key === 'Backspace')) || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
   if (anyModalOpen()) return;
   const el = document.activeElement;
   if (el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) return;

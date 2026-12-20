@@ -1,4 +1,4 @@
-"""Úložiště nastavení účtů. Hesla jdou do systémové klíčenky (Správce pověření Windows)."""
+"""Úložiště nastavení účtů. Hesla jdou do systémové klíčenky (Správce pověření Windows, Klíčenka macOS)."""
 
 import json
 import os
@@ -21,14 +21,19 @@ except Exception:  # keyring není nainstalovaný nebo nemá backend
 SERVICE = "Mailer"  # neměnit (původní název aplikace): pod tímto jménem jsou uložená hesla
 
 
-PORTABLE_MARKER = "portable.txt"  # leží-li vedle NormanMail.exe, data jsou přímo ve složce s ním
+PORTABLE_MARKER = "portable.txt"  # leží-li vedle NormanMail.exe (NormanMail.app), data jsou přímo ve složce s ním
 PORTABLE_LEGACY = "data"          # do verze 1.0.2 byla data portable verze v podsložce data
 
 
 def portable_dir():
-    """Složka portable verze (sestavená aplikace se souborem portable.txt vedle exe), jinak None."""
+    """Složka portable verze (sestavená aplikace se souborem portable.txt vedle exe / vedle NormanMail.app),
+    jinak None."""
     if getattr(sys, "frozen", False):
         base = Path(sys.executable).resolve().parent
+        if sys.platform == "darwin":  # …/NormanMail.app/Contents/MacOS/NormanMail → složka s NormanMail.app
+            import macos
+            app = macos.bundle_path()
+            base = app.parent if app else base
         if (base / PORTABLE_MARKER).exists():
             return base
     return None
@@ -73,7 +78,10 @@ def _data_dir() -> Path:
         return Path(os.environ["MAILER_DATA"])
     if portable_dir():
         return _migrate_portable(portable_dir())
-    target = Path(os.environ.get("APPDATA") or Path.home()) / "Mailer"  # původní název aplikace, neměnit
+    if sys.platform == "darwin":  # verze pro macOS je nová, starý název Mailer nepotřebuje
+        target = Path.home() / "Library" / "Application Support" / "NormanMail"
+    else:
+        target = Path(os.environ.get("APPDATA") or Path.home()) / "Mailer"  # původní název aplikace, neměnit
     legacy = Path(__file__).resolve().parent / "data"  # dřívější umístění vedle zdrojáků
     if not target.exists() and legacy.is_dir():
         shutil.copytree(legacy, target)

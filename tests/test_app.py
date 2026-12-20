@@ -175,7 +175,7 @@ class AppInfoTest(AppBase):
             cs.assert_called_once()
             with mock.patch.object(app_module.taskbar, "create_shortcut", side_effect=OSError("denied")):
                 self.post("/api/app/shortcut", {"where": where}, status=500)
-            with mock.patch.object(app_module.os, "startfile", create=True) as sf:
+            with mock.patch.object(app_module, "open_in_system") as sf:
                 self.post("/api/app/data-folder")
                 self.post("/api/i18n/folder")
             self.assertEqual(sf.call_count, 2)

@@ -153,7 +153,8 @@ class UpdaterBackgroundTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.exe = self.tmp / "NormanMail.exe"
         self.exe.write_bytes(b"exe")
-        self.patches = [mock.patch.object(updater, "frozen", lambda: True),
+        self.patches = [mock.patch.object(updater, "MACOS", False),
+                        mock.patch.object(updater, "frozen", lambda: True),
                         mock.patch.object(updater, "exe_path", lambda: self.exe)]
         for p in self.patches:
             p.start()

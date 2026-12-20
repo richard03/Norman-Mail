@@ -109,8 +109,24 @@ class DataDirTest(unittest.TestCase):
     def test_appdata_copies_legacy(self):
         appdata = Path(tempfile.mkdtemp())
         with mock.patch.dict(os.environ, {"MAILER_DATA": "", "APPDATA": str(appdata)}), \
-                mock.patch.object(store, "portable_dir", return_value=None):
+                mock.patch.object(store, "portable_dir", return_value=None), \
+                mock.patch.object(store.Path, "home", return_value=appdata):
+            if sys.platform == "darwin":
+                self.assertEqual(store._data_dir(), appdata / "Library" / "Application Support" / "NormanMail")
+                return
             self.assertEqual(store._data_dir(), appdata / "Mailer")
+
+    def test_portable_next_to_app_bundle(self):
+        """macOS: portable.txt leží vedle NormanMail.app, ne uvnitř balíčku."""
+        if sys.platform != "darwin":
+            self.skipTest("jen macOS")
+        base = Path(tempfile.mkdtemp()).resolve()
+        exe = base / "NormanMail.app" / "Contents" / "MacOS" / "NormanMail"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        (base / store.PORTABLE_MARKER).write_text("")
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "executable", str(exe)):
+            self.assertEqual(store.portable_dir(), base)
 
 
 # --------------------------------------------------------------------------

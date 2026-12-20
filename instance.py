@@ -3,6 +3,7 @@
 Dvě instance nad stejnými daty by si přepisovaly databázi a nastavení, a po automatické aktualizaci se
 nová verze spouští, zatímco stará končí. Zámek je proto pojmenovaný mutex odvozený od složky s daty:
 nainstalovaná a portable verze (jiná data) můžou běžet současně, stejná data jen jednou.
+Na macOS stejně pojmenovaný zamčený soubor (flock) v dočasné složce uživatele, uvnitř je PID běžící instance.
 """
 
 import ctypes
@@ -10,6 +11,7 @@ import hashlib
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from ctypes import wintypes
@@ -17,15 +19,44 @@ from pathlib import Path
 
 ERROR_ALREADY_EXISTS = 183
 SW_RESTORE = 9
-_mutex = None  # drží se po celou dobu běhu procesu
+_mutex = None  # drží se po celou dobu běhu procesu (Windows: handle mutexu, macOS: zamčený soubor)
+
+
+def _key(data_dir) -> str:
+    return hashlib.sha256(str(Path(data_dir).resolve()).lower().encode()).hexdigest()[:16]
+
+
+def _lock_file(data_dir) -> Path:
+    return Path(tempfile.gettempdir()) / f"NormanMail-{_key(data_dir)}.lock"
+
+
+def _acquire_posix(data_dir) -> bool:
+    global _mutex
+    import fcntl
+    path = _lock_file(data_dir)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return True  # zámek nejde vytvořit – raději spustit, než aplikaci zablokovat
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    _mutex = fd
+    return True
 
 
 def acquire(data_dir) -> bool:
     """True = jsme jediná instance pro tato data. False = už běží jiná."""
     global _mutex
+    if sys.platform == "darwin":
+        return _acquire_posix(data_dir)
     if sys.platform != "win32":
         return True
-    key = hashlib.sha256(str(Path(data_dir).resolve()).lower().encode()).hexdigest()[:16]
+    key = _key(data_dir)
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.restype = wintypes.HANDLE
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -50,8 +81,16 @@ def wait_and_acquire(data_dir, timeout=20.0) -> bool:
         time.sleep(0.25)
 
 
-def activate_existing(title) -> bool:
-    """Přenese okno již běžící instance (jiný proces, okno s daným názvem) do popředí."""
+def activate_existing(title, data_dir=None) -> bool:
+    """Přenese okno již běžící instance (jiný proces, okno s daným názvem) do popředí. Na macOS podle PID
+    v zamčeném souboru instance pro data_dir."""
+    if sys.platform == "darwin" and data_dir is not None:
+        try:
+            pid = int(_lock_file(data_dir).read_text().strip())
+        except (OSError, ValueError):
+            return False
+        import macos
+        return macos.activate_pid(pid)
     if sys.platform != "win32":
         return False
     user32, me, found = ctypes.windll.user32, os.getpid(), []
@@ -86,7 +125,7 @@ def cleanup_stale_bundles(min_age=600):
     Mažou se jen naše složky (podle obsahu), starší než min_age sekund. Složku napřed přejmenujeme:
     Windows nedovolí přejmenovat složku s otevřenými soubory, takže složku jiné běžící instance nepoškodíme."""
     current = getattr(sys, "_MEIPASS", None)
-    if not getattr(sys, "frozen", False) or not current:
+    if not getattr(sys, "frozen", False) or not current or sys.platform != "win32":  # macOS: balíček .app
         return
     current = Path(current).resolve()
     now = time.time()

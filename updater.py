@@ -10,12 +10,19 @@ Průběh: kontrola minutu po startu a pak jednou denně (jen sestavená aplikace
 zavření aplikace se běžící exe přejmenuje na .old (Windows to u běžícího programu dovolí) a .new zaujme
 jeho místo → nová verze po startu smaže .old. Kde do složky s exe nejde zapisovat, aplikace jen nabídne
 stránku ke stažení. Na GitHub se neposílá nic o uživateli, jen běžný požadavek s verzí aplikace.
+
+macOS: vydání má navíc NormanMail-macOS-<arch>.zip (balíček NormanMail.app pro arm64 / x86_64) a vlastní
+podepsaný manifest latest-macos-<arch>.json (+ .sig) ve stejném formátu. Zip se stáhne vedle aplikace jako NormanMail.app.new, při
+instalaci se rozbalí (ditto), běžící NormanMail.app se přejmenuje na .old (macOS to dovolí) a rozbalený
+balíček zaujme jeho místo. Vydání bez souborů pro macOS se na Macu tváří jako „žádná novější verze“.
 """
 
 import hashlib
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -30,6 +37,10 @@ from version import VERSION
 REPO = "richard03/Norman-Mail"
 ASSET = "NormanMail.exe"
 MANIFEST = "latest.json"
+MACOS = sys.platform == "darwin"
+MAC_ARCH = platform.machine() or "arm64"         # arm64 (Apple Silicon) / x86_64 (Intel)
+MAC_ASSET = f"NormanMail-macOS-{MAC_ARCH}.zip"   # zip s NormanMail.app (ditto -c -k --keepParent)
+MAC_MANIFEST = f"latest-macos-{MAC_ARCH}.json"   # verze, SHA-256 a velikost zipu pro macOS
 PUBLIC_KEY = bytes.fromhex("9ba184047f594af0421e1afa9f9fcb0e60dbc3de37d09e865d2834ea6c696c49")
 DOWNLOAD_PAGE = f"https://github.com/{REPO}/releases/latest"
 
@@ -56,14 +67,25 @@ def parse_version(s):
     return tuple(int(x) for x in s.split("."))
 
 
+def asset() -> str:
+    """Soubor s aplikací pro tento systém (NormanMail.exe, na macOS NormanMail-macOS-<arch>.zip)."""
+    return MAC_ASSET if MACOS else ASSET
+
+
+def platform_manifest() -> str:
+    """Podepsaný manifest pro tento systém (latest.json, na macOS latest-macos-<arch>.json)."""
+    return MAC_MANIFEST if MACOS else MANIFEST
+
+
 def _urls(version=None):
-    """(adresa latest.json, adresa exe dané verze). NORMANMAIL_UPDATE_URL přesměruje kontrolu jinam
-    (zkoušení aktualizací): složka s latest.json, latest.json.sig a NormanMail.exe. Podpis platí i tam."""
+    """(adresa manifestu, adresa exe dané verze). NORMANMAIL_UPDATE_URL přesměruje kontrolu jinam
+    (zkoušení aktualizací): složka s latest.json, latest.json.sig a NormanMail.exe (na macOS
+    latest-macos-<arch>.json, latest-macos-<arch>.json.sig a NormanMail-macOS-<arch>.zip). Podpis platí i tam."""
     base = os.environ.get("NORMANMAIL_UPDATE_URL", "").rstrip("/")
     if base and (base.startswith("https://") or re.match(r"http://(127\.0\.0\.1|localhost)(:\d+)?(/|$)", base)):
-        return f"{base}/{MANIFEST}", f"{base}/{ASSET}"
-    return (f"https://github.com/{REPO}/releases/latest/download/{MANIFEST}",
-            f"https://github.com/{REPO}/releases/download/v{version}/{ASSET}")
+        return f"{base}/{platform_manifest()}", f"{base}/{asset()}"
+    return (f"https://github.com/{REPO}/releases/latest/download/{platform_manifest()}",
+            f"https://github.com/{REPO}/releases/download/v{version}/{asset()}")
 
 
 def _open(url):
@@ -154,10 +176,17 @@ def fetch_release_manifest(version) -> dict:
 # --------------------------------------------------------------------------
 
 def frozen() -> bool:
+    if MACOS:
+        import macos
+        return macos.bundle_path() is not None
     return bool(getattr(sys, "frozen", False)) and Path(sys.executable).suffix.lower() == ".exe"
 
 
 def exe_path() -> Path:
+    """Spuštěný NormanMail.exe, na macOS balíček NormanMail.app."""
+    if MACOS:
+        import macos
+        return macos.bundle_path() or Path(sys.executable)
     return Path(sys.executable)
 
 
@@ -186,7 +215,8 @@ class _NotWritable(Exception):
 
 
 def download(m) -> Path:
-    """Stáhne exe verze m do NormanMail.exe.new (ověřené velikostí a SHA-256)."""
+    """Stáhne exe verze m do NormanMail.exe.new (na macOS zip do NormanMail.app.new), ověřené velikostí
+    a SHA-256."""
     new = _sibling(".new")
     if _matches(new, m):
         return new  # staženo už dřív
@@ -314,22 +344,60 @@ def install(restart: bool):
         if not _matches(new, _manifest):  # soubor se mezitím změnil
             _state.update(status="error", error=("err.update.badHash", {}))
             raise UpdateError("err.update.badHash")
-        old = _sibling(".old")
         try:
-            old.unlink(missing_ok=True)
-        except OSError:  # starou verzi ještě drží předchozí proces
-            old = _sibling(f".{os.getpid()}.old")
-        try:
-            os.replace(exe, old)  # běžící exe přejmenovat jde, smazat ne
-            try:
-                os.replace(new, exe)
-            except OSError:
-                os.replace(old, exe)
-                raise
-        except OSError as e:
+            if MACOS:
+                _swap_bundle(exe, new)
+            else:
+                _swap_exe(exe, new)
+        except (OSError, subprocess.CalledProcessError) as e:
             raise UpdateError("err.update.install", error=str(e)) from None
         _state["status"] = "installed"
         _restart = restart
+
+
+def _old_path() -> Path:
+    """Kam odložit běžící verzi: .old, a když ho ještě drží předchozí proces, .<pid>.old."""
+    old = _sibling(".old")
+    try:
+        if old.is_dir():
+            shutil.rmtree(old)
+        else:
+            old.unlink(missing_ok=True)
+    except OSError:
+        old = _sibling(f".{os.getpid()}.old")
+    return old
+
+
+def _swap_exe(exe: Path, new: Path):
+    old = _old_path()
+    os.replace(exe, old)  # běžící exe přejmenovat jde, smazat ne
+    try:
+        os.replace(new, exe)
+    except OSError:
+        os.replace(old, exe)
+        raise
+
+
+def _swap_bundle(app: Path, new_zip: Path):
+    """macOS: rozbalí zip s NormanMail.app a vymění ho za běžící balíček (ten jde přejmenovat)."""
+    staging = _sibling(".staging")
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        subprocess.run(["ditto", "-x", "-k", str(new_zip), str(staging)], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        bundles = [p for p in staging.iterdir() if p.suffix == ".app" and p.is_dir()]
+        if len(bundles) != 1:
+            raise OSError(f"{new_zip.name}: v archivu není právě jeden balíček .app")
+        old = _old_path()
+        os.replace(app, old)
+        try:
+            os.replace(bundles[0], app)
+        except OSError:
+            os.replace(old, app)
+            raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    new_zip.unlink(missing_ok=True)
 
 
 def install_on_exit():
@@ -347,8 +415,11 @@ def relaunch():
         return
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")  # nová instance si rozbalí vlastní soubory
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    # macOS: balíček .app se spouští přes LaunchServices (open -n: nová instance, i když stará ještě končí)
+    cmd = (["open", "-n", str(exe_path()), "--args", "--after-update"] if MACOS
+           else [str(exe_path()), "--after-update"])
     try:
-        subprocess.Popen([str(exe_path()), "--after-update"], env=env, creationflags=flags, close_fds=True,
+        subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
         print("Novou verzi nejde spustit:", e)
@@ -364,9 +435,13 @@ def cleanup():
         exe = exe_path()
         for _ in range(30):
             left = False
-            for f in [*exe.parent.glob(exe.name + ".*.old"), _sibling(".old"), _sibling(".part")]:
+            for f in [*exe.parent.glob(exe.name + ".*.old"), _sibling(".old"), _sibling(".part"),
+                      _sibling(".staging")]:
                 try:
-                    f.unlink(missing_ok=True)
+                    if f.is_dir():  # macOS: stará verze je balíček .app
+                        shutil.rmtree(f)
+                    else:
+                        f.unlink(missing_ok=True)
                 except OSError:
                     left = True
             if not left:

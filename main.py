@@ -1,7 +1,7 @@
-"""Norman Mail – desktopová aplikace v nativním okně (Edge WebView2).
+"""Norman Mail – desktopová aplikace v nativním okně (Edge WebView2 na Windows, WKWebView na macOS).
 
 Neběží žádný síťový server: stránka se načítá ze složky static přes virtuální doménu WebView2
-(https://mailer-app.example/) a rozhraní volá Python přes most pywebview (Api.request). Jiný program
+(https://mailer-app.example/; na macOS vlastní schéma normanmail://mailer-app.example/, viz macos.py) a rozhraní volá Python přes most pywebview (Api.request). Jiný program
 ani jiný uživatel počítače se tak k aplikaci nepřipojí. Jen při přihlášení přes Google krátce běží
 server pro návrat z prohlížeče (app.OAuthListener)."""
 
@@ -23,7 +23,7 @@ def unblock_bundled_dlls():
     a aplikace spadne s „Failed to resolve Python.Runtime.Loader.Initialize“. Značku (alternativní datový
     proud Zone.Identifier) proto u knihoven odstraníme dřív, než se .NET načte. Kde do složky zapisovat
     nejde, pomůže NormanMail.exe.config (loadFromRemoteSources)."""
-    if not getattr(sys, "frozen", False):
+    if not getattr(sys, "frozen", False) or sys.platform != "win32":
         return
     for dll in Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)).rglob("*.dll"):
         try:
@@ -37,9 +37,11 @@ unblock_bundled_dlls()
 import i18n  # noqa: E402
 import instance  # noqa: E402
 import layout  # noqa: E402
+import macos  # noqa: E402
 from store import DATA_DIR  # noqa: E402
 
 APP_NAME = "Norman Mail"
+MACOS = sys.platform == "darwin"
 
 
 def ensure_single_instance():
@@ -49,7 +51,7 @@ def ensure_single_instance():
     locked = (instance.wait_and_acquire(DATA_DIR, timeout=60) if "--after-update" in sys.argv[1:]
               else instance.acquire(DATA_DIR))
     if not locked:
-        instance.activate_existing(APP_NAME)
+        instance.activate_existing(APP_NAME, DATA_DIR)
         sys.exit(0)
 
 
@@ -66,7 +68,8 @@ import updater  # noqa: E402
 
 SAFE_SCHEMES = {"http", "https", "mailto"}
 APP_HOST = "mailer-app.example"  # virtuální doména (.example nikdy neexistuje na internetu)
-APP_URL = f"https://{APP_HOST}/index.html"
+APP_PREFIX = f"{macos.SCHEME if MACOS else 'https'}://{APP_HOST}/"  # macOS: vlastní schéma (macos.py)
+APP_URL = APP_PREFIX + "index.html"
 
 
 def open_external(url) -> bool:
@@ -78,7 +81,9 @@ def open_external(url) -> bool:
 
 
 class _SafeBrowser:
-    open = staticmethod(open_external)
+    @staticmethod
+    def open(url, *_args, **_kwargs):  # Cocoa volá webbrowser.open(url, 2, True)
+        return open_external(url)
 
 
 def harden_link_handling():
@@ -133,9 +138,6 @@ def map_static_folder(folder):
     edgechromium.EdgeChrome.on_webview_ready = on_webview_ready
 
 
-APP_PREFIX = f"https://{APP_HOST}/"
-
-
 def navigation_allowed(uri: str) -> bool:
     """Hlavní okno smí zobrazovat jen aplikaci. Cizí stránka by dostala most window.pywebview.api
     (pywebview ho vkládá do každé stránky) a s ním přístup k poště – třeba po přetažení odkazu do okna."""
@@ -176,7 +178,9 @@ def lock_navigation():
 def mark_from_internet(path):
     """Značka Mark of the Web (jako u stažených souborů): Windows pak u přílohy z cizího mailu varují –
     SmartScreen zkontroluje spustitelné soubory, Office otevře dokument v chráněném zobrazení.
-    Na disku bez NTFS (FAT na flashce) značku uložit nejde – nevadí."""
+    Na disku bez NTFS (FAT na flashce) značku uložit nejde – nevadí. Na macOS značka com.apple.quarantine."""
+    if MACOS:
+        return macos.quarantine(path)
     try:
         with open(f"{path}:Zone.Identifier", "wb") as f:
             f.write(b"[ZoneTransfer]\r\nZoneId=3\r\n")
@@ -204,8 +208,8 @@ def cleanup_opened(max_age=OPEN_KEEP):
 
 
 def open_file(path):
-    """Otevře soubor v programu, který má Windows pro daný typ nastavený (PDF třeba v prohlížeči)."""
-    os.startfile(path)  # noqa: S606 – jen kopie přílohy s ověřenou příponou (Api.open_attachment)
+    """Otevře soubor v programu, který má systém pro daný typ nastavený (PDF třeba v prohlížeči)."""
+    server_app.open_in_system(path)  # jen kopie přílohy s ověřenou příponou (Api.open_attachment)
 
 
 def free_path(path: Path) -> Path:
@@ -318,7 +322,10 @@ def resource(name):
 
 
 def pin_identity(window):
-    """Po zobrazení okna: identita pro hlavní panel (připnutá ikona pak spouští Norman Mail, ne Python)."""
+    """Po zobrazení okna: identita pro hlavní panel (připnutá ikona pak spouští Norman Mail, ne Python).
+    Na macOS ji určuje balíček NormanMail.app."""
+    if sys.platform != "win32":
+        return
     try:
         hwnd = 0
         try:
@@ -338,7 +345,16 @@ def restore_window(window):
     """Před zobrazením okna: poloha, velikost a maximalizace z minula (ve fyzických pixelech WinForms).
     Okno, které by po odpojení monitoru nebo změně rozlišení leželo mimo obrazovku, zůstane na výchozím místě."""
     st = layout.load()
+    if MACOS:
+        window.real_url = APP_URL  # vlastní schéma: pywebview by pro ně jinak spustil HTTP server (viz main())
     if "width" not in st:  # první spuštění (nebo jen šířky sloupců z vývojového serveru)
+        return
+    if MACOS:
+        try:
+            if macos.restore_frame(window.native, st):
+                window.events.shown += lambda: macos.zoom_later(window.native)
+        except Exception as e:
+            print("Polohu okna nelze obnovit:", e)
         return
     try:
         from System.Drawing import Point, Rectangle, Size
@@ -360,6 +376,12 @@ def restore_window(window):
 
 def save_window(window):
     """Při zavírání okna: uloží běžnou (nemaximalizovanou) polohu a velikost a zda bylo maximalizované."""
+    if MACOS:
+        try:
+            layout.update(**macos.frame_state(window.native))
+        except Exception as e:
+            print("Polohu okna nelze uložit:", e)
+        return
     try:
         from System.Windows.Forms import FormWindowState
         form = window.native
@@ -393,8 +415,9 @@ def webview2_installed() -> bool:
 
 
 def require_webview2() -> bool:
-    """Bez WebView2 se okno nezobrazí – nabídne stažení (Windows 11 ho má vždy, Windows 10 skoro vždy)."""
-    if webview2_installed():
+    """Bez WebView2 se okno nezobrazí – nabídne stažení (Windows 11 ho má vždy, Windows 10 skoro vždy).
+    macOS má WKWebView vždy."""
+    if sys.platform != "win32" or webview2_installed():
         return True
     import ctypes
     answer = ctypes.windll.user32.MessageBoxW(
@@ -414,19 +437,25 @@ def main():
     server_app.start_background()
     updater.start(lambda: server_app.database.settings()["auto_update"])
     langupdate.start(lambda: server_app.database.settings()["auto_update"])
-    harden_link_handling()
-    lock_navigation()
-    disable_tracking_prevention()
-    map_static_folder(resource("static"))
+    if MACOS:
+        macos.set_app_name(APP_NAME)
+        macos.install(resource("static"), APP_HOST, navigation_allowed, frame_navigation_allowed, _SafeBrowser)
+    else:
+        harden_link_handling()
+        lock_navigation()
+        disable_tracking_prevention()
+        map_static_folder(resource("static"))
     webview.settings["ALLOW_DOWNLOADS"] = True
     api = Api()
-    window = webview.create_window(APP_NAME, APP_URL, js_api=api, width=1600, height=950,
+    # macOS: adresu s vlastním schématem pywebview považuje za místní soubor a spustil by pro ni HTTP server;
+    # okno se proto vytvoří bez adresy a restore_window (before_show) ji nastaví těsně před načtením
+    window = webview.create_window(APP_NAME, None if MACOS else APP_URL, js_api=api, width=1600, height=950,
                                    min_size=(960, 600), text_select=True)
     api._window = window
-    server_app.QUIT = window.destroy
+    server_app.QUIT = (lambda: macos.close_window(window.native)) if MACOS else window.destroy
     window.events.before_show += restore_window  # obě události běží synchronně ve vlákně okna
     window.events.closing += save_window
-    icon = resource("assets/mailer.ico")
+    icon = resource("assets/mailer-256.png" if MACOS else "assets/mailer.ico")
     window.events.shown += lambda: pin_identity(window)
     window.events.shown += updater.cleanup  # nová verze naběhla: stará (.old) už není potřeba
     webview.start(icon=icon if os.path.exists(icon) else None, private_mode=False,

@@ -5,6 +5,7 @@ build/
 dist/
 *.spec
 !NormanMail.spec
+!NormanMail-macOS.spec
 languages/_*
 google_client.json
 .coverage

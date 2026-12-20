@@ -49,6 +49,7 @@ class UpdaterTest(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         port = self.server.server_address[1]
         self.patches = [
+            mock.patch.object(updater, "MACOS", False),  # výměna exe (Windows); macOS viz MacBundleUpdateTest
             mock.patch.object(updater, "PUBLIC_KEY", PUBLIC),
             mock.patch.object(updater, "VERSION", "1.0.0"),
             mock.patch.object(updater, "frozen", lambda: True),
@@ -138,6 +139,90 @@ class UpdaterTest(unittest.TestCase):
         st = updater.status()
         self.assertEqual((st["status"], st["error"][0]), ("error", "err.update.network"))
         self.server = None
+
+
+
+@unittest.skipUnless(sys.platform == "darwin", "jen macOS (ditto)")
+class MacBundleUpdateTest(unittest.TestCase):
+    """macOS: stažený zip s NormanMail.app se rozbalí a vymění za běžící balíček."""
+
+    def setUp(self):
+        import subprocess
+        self.tmp = Path(tempfile.mkdtemp())
+        self.web, self.apps = self.tmp / "web", self.tmp / "Applications"
+        self.web.mkdir()
+        self.apps.mkdir()
+        self.app = self.apps / "NormanMail.app"
+        (self.app / "Contents" / "MacOS").mkdir(parents=True)
+        (self.app / "Contents" / "MacOS" / "NormanMail").write_text("old")
+        build = self.tmp / "build" / "NormanMail.app" / "Contents" / "MacOS"
+        build.mkdir(parents=True)
+        (build / "NormanMail").write_text("new")
+        zip_path = self.tmp / updater.MAC_ASSET
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", str(build.parent.parent), str(zip_path)], check=True)
+        self.zip = zip_path.read_bytes()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Quiet, directory=str(self.web)))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.patches = [
+            mock.patch.object(updater, "MACOS", True),
+            mock.patch.object(updater, "PUBLIC_KEY", PUBLIC),
+            mock.patch.object(updater, "VERSION", "1.0.0"),
+            mock.patch.object(updater, "frozen", lambda: True),
+            mock.patch.object(updater, "exe_path", lambda: self.app),
+            mock.patch.dict(os.environ, {"NORMANMAIL_UPDATE_URL": f"http://127.0.0.1:{self.server.server_address[1]}"}),
+        ]
+        for p in self.patches:
+            p.start()
+        updater._state.update(status="idle", version=None, notes="", error=None, checked=None)
+        updater._manifest = None
+        updater._restart = False
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        updater._state.update(status="idle", version=None, notes="", error=None, checked=None)
+        updater._restart = False
+
+    def release(self, data):
+        (self.web / updater.MAC_ASSET).write_bytes(data)
+        body = json.dumps({"version": "1.0.1", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                           "notes": "Novinky"}).encode()
+        (self.web / updater.MAC_MANIFEST).write_bytes(body)
+        (self.web / (updater.MAC_MANIFEST + ".sig")).write_text(ed25519.sign(SECRET, body).hex())
+
+    def test_check_download_install_cleanup(self):
+        self.release(self.zip)
+        (self.web / updater.MANIFEST).write_text("{}")  # manifest pro Windows se na Macu nečte
+        updater.check()
+        self.assertEqual(updater.status()["status"], "ready")
+        self.assertEqual((self.apps / "NormanMail.app.new").read_bytes(), self.zip)
+        updater.install(restart=True)
+        self.assertEqual((self.app / "Contents" / "MacOS" / "NormanMail").read_text(), "new")
+        self.assertEqual((self.apps / "NormanMail.app.old" / "Contents" / "MacOS" / "NormanMail").read_text(), "old")
+        self.assertFalse((self.apps / "NormanMail.app.new").exists())
+        self.assertFalse((self.apps / "NormanMail.app.staging").exists())
+        with mock.patch.object(updater.subprocess, "Popen") as P:
+            updater.relaunch()
+        self.assertEqual(P.call_args[0][0], ["open", "-n", str(self.app), "--args", "--after-update"])
+        with mock.patch.object(updater.threading, "Thread") as T:
+            updater.cleanup()
+            T.call_args.kwargs["target"]()
+        self.assertEqual(sorted(p.name for p in self.apps.iterdir()), ["NormanMail.app"])
+
+    def test_bad_archive_keeps_running_app(self):
+        self.release(b"not a zip")
+        updater.check()
+        with self.assertRaises(updater.UpdateError) as cm:
+            updater.install(restart=False)
+        self.assertEqual(cm.exception.key, "err.update.install")
+        self.assertEqual((self.app / "Contents" / "MacOS" / "NormanMail").read_text(), "old")
+
+    def test_release_without_macos_files_is_current(self):
+        make_release(self.web, "1.0.1", b"windows only")  # jen latest.json a NormanMail.exe
+        updater.check()
+        self.assertEqual(updater.status()["status"], "current")
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import io
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ import i18n
 from i18n import t as tr
 import langupdate
 import layout
+import macos
 import mail
 import sync
 import taskbar
@@ -62,7 +64,7 @@ def migrate_language():
     """Do verze 1.0.2 znamenal nezvolený jazyk „podle Windows“, teď angličtinu. Kdo aplikaci už používá
     (má účet), dostane natrvalo jazyk, který viděl dosud, aby se mu po aktualizaci nepřepnul."""
     if not database.settings()["language"] and store.list_public():
-        win = i18n.windows_language()
+        win = i18n.system_language()
         database.update_settings({"language": win if win in {l["code"] for l in i18n.languages()} else i18n.BASE})
 
 
@@ -165,7 +167,7 @@ SHORTCUT_NAME = "Norman Mail"
 def app_info():
     """Verze a stav zástupců (Nastavení → Aplikace)."""
     shortcuts = {}
-    if EMBEDDED:
+    if EMBEDDED and sys.platform == "win32":  # na macOS se aplikace připíná v Docku
         for where in taskbar.CSIDL:
             try:
                 shortcuts[where] = os.path.exists(taskbar.shortcut_path(where, SHORTCUT_NAME))
@@ -1404,12 +1406,20 @@ def i18n_get():
                    choose=choose, folder=str(i18n.user_dir()), generation=generation)
 
 
+def open_in_system(path):
+    """Otevře soubor v programu nastaveném v systému, složku v Průzkumníku (Windows) / ve Finderu (macOS)."""
+    if sys.platform == "win32":
+        os.startfile(path)  # noqa: S606
+    else:
+        macos.open_path(path)
+
+
 def _open_folder(folder):
-    """Otevře složku v Průzkumníku (vytvoří ji). Jen desktopová aplikace."""
+    """Otevře složku v Průzkumníku / ve Finderu (vytvoří ji). Jen desktopová aplikace."""
     if not EMBEDDED:
         return jsonify(error=i18n.t("error.desktopOnly")), 400
     folder.mkdir(parents=True, exist_ok=True)
-    os.startfile(folder)
+    open_in_system(folder)
     return jsonify(folder=str(folder))
 
 

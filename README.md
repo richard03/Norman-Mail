@@ -20,6 +20,21 @@ Jedinou systémovou součástí, kterou Norman Mail potřebuje, je **Microsoft E
 
 **Spuštění ze zdrojových kódů** (pro vývoj): `start.bat`, nebo `.venv\Scripts\python main.py`.
 
+### macOS
+
+Funkčně stejná aplikace jako pro Windows, jen s macOS protějšky systémových částí (`macos.py`):
+
+- **Spuštění:** `NormanMail.app` (macOS 11+, zvlášť pro Apple Silicon `arm64` a Intel `x86_64`) z `NormanMail-macOS-<arch>.zip`, přetáhněte do Aplikací. Aplikace není podepsaná certifikátem Apple, proto ji poprvé otevřete pravým tlačítkem → *Otevřít* (nebo `xattr -dr com.apple.quarantine NormanMail.app`). Do Docku ji připnete jako každou jinou aplikaci (sekce se zástupci v Nastavení je jen pro Windows).
+- **Data** jsou v `~/Library/Application Support/NormanMail`, hesla a klíč k databázi v **Klíčence** (služba `Mailer`). Ad-hoc podepsaná aplikace má po každé aktualizaci nový podpis, takže se Klíčenka může jednou zeptat na přístup – zvolte *Vždy povolit*. **Portable režim:** `portable.txt` vedle `NormanMail.app`; data jsou pak ve složce s ní (aplikaci spuštěnou přímo ze staženého zipu macOS přesouvá do dočasného umístění, proto ji z karantény nejdřív uvolněte).
+- **Rozhraní** zobrazuje WKWebView (součást macOS, nic se neinstaluje). Stránka se načítá z vlastního schématu `normanmail://mailer-app.example/`, které soubory podává přímo ze složky `static` – ani tady se neotevírá žádný port. WKWebView uplatňuje CSP stránky i na skripty, které vkládá pywebview, proto `index.html` dostává na macOS v `script-src` navíc `'unsafe-eval'` (most pywebview používá `new Function` / `eval`; skripty aplikace ne, obsah zpráv je dál v rámci bez skriptů). Navigace mimo aplikaci se ruší stejně jako na Windows, odkazy jdou do výchozího prohlížeče (jen `http`, `https`, `mailto`).
+- Přílohy otevřené nebo uložené z aplikace dostanou značku karantény (`com.apple.quarantine`, obdoba Mark of the Web). Jediná instance se hlídá zamčeným souborem v dočasné složce uživatele. Klávesa Backspace (na Macu „delete“) maže zprávu stejně jako Delete. Texty, které se na macOS liší (Klíčenka místo Správce pověření…), mají v katalogu variantu `<klíč>.macos`.
+- **Automatické aktualizace:** aplikace stahuje `NormanMail-macOS-<arch>.zip` podle podepsaného `latest-macos-<arch>.json`, rozbalí ho vedle sebe a vymění balíček `.app` (při zavření nebo po kliknutí na *Aktualizovat*). Vydání bez souborů pro macOS se na Macu hlásí jako aktuální.
+- **Sestavení:** `./build.command` (potřebuje Python 3.10+, např. `brew install python@3.13`; závislosti jsou zafixované v `requirements-macos.txt` a `requirements-build-macos.txt`, vygenerované `uv pip compile … --python-platform macos -c requirements.txt`). Vznikne `dist/NormanMail.app` a `dist/NormanMail-macOS-<arch>.zip`. Podpis certifikátem: `export NORMANMAIL_CODESIGN_IDENTITY="Developer ID Application: …"`.
+- **Vydání:** po vydání pro Windows na Macu `git checkout vX.Y.Z` a `.venv/bin/python tools/release.py --macos --notes "Co je nového"` (soukromý klíč v `~/.normanmail/release_key`). Soubory se přidají k existujícímu release přes `gh`.
+- **Ze zdrojových kódů:** `./start.command`, nebo `.venv/bin/python main.py`.
+
+**Vývojový server** (rozhraní v prohlížeči, jen pro ladění): `.venv\Scripts\python tools\dev_server.py` otevře <http://127.0.0.1:8765/>. Není součástí `NormanMail.exe`. Dokud běží, může se k němu připojit kterýkoli program na počítači, proto ho nepouštějte mimo vývoj.
+
 **Vývojový server** (rozhraní v prohlížeči, jen pro ladění): `.venv\Scripts\python tools\dev_server.py` otevře <http://127.0.0.1:8765/>. Není součástí `NormanMail.exe`. Dokud běží, může se k němu připojit kterýkoli program na počítači, proto ho nepouštějte mimo vývoj.
 
 ### Jak to funguje

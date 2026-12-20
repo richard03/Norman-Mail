@@ -252,6 +252,23 @@ def user_dir() -> Path:
     return DATA_DIR / "languages"
 
 
+# Texty, které se na macOS liší (Klíčenka místo Správce pověření…): klíč „<klíč>.macos“ má tam přednost.
+PLATFORM = "macos" if sys.platform == "darwin" else None
+PLATFORM_SUFFIXES = (".macos",)  # varianty se nepočítají do chybějících překladů (záloha je text bez přípony)
+
+
+def _lookup(texts, base, key):
+    """Text klíče v jazyce (texts) s anglickou zálohou (base), s ohledem na variantu pro tento systém.
+    Chybí-li překlad varianty, zůstane přeložený text bez ní (raději než anglická věta uprostřed češtiny)."""
+    if PLATFORM:
+        variant = f"{key}.{PLATFORM}"
+        if variant in texts:
+            return texts[variant]
+        if key not in texts and variant in base:
+            return base[variant]
+    return texts.get(key, base.get(key, key))
+
+
 _lock = threading.Lock()
 _catalogs = None       # {jazyk: {"meta", "texts", "sources": [...]}}
 _problems = []         # [{"file", "error"}] – soubory, které nešly použít
@@ -298,7 +315,7 @@ def _ensure():
 def languages():
     """Dostupné jazyky pro výběr v Nastavení."""
     _ensure()
-    base_keys = set(_catalogs[BASE]["texts"])
+    base_keys = {k for k in _catalogs[BASE]["texts"] if not k.endswith(PLATFORM_SUFFIXES)}
     out = []
     for code, cat in sorted(_catalogs.items(), key=lambda kv: kv[1]["meta"]["name"].lower()):
         missing = len(base_keys - set(cat["texts"])) if code != BASE else 0
@@ -315,8 +332,11 @@ def problems():
             for p in _problems]
 
 
-def windows_language():
-    """Jazyk rozhraní Windows (např. „cs“), nebo None."""
+def system_language():
+    """Jazyk rozhraní systému (např. „cs“), nebo None."""
+    if sys.platform == "darwin":
+        import macos
+        return macos.system_language()
     try:
         import ctypes
         import locale
@@ -354,7 +374,13 @@ def catalog(code=None):
     _ensure()
     code = code or _current
     cat = _catalogs.get(code) or _catalogs[BASE]
-    texts = {**_catalogs[BASE]["texts"], **cat["texts"]}
+    base = _catalogs[BASE]["texts"]
+    texts = {**base, **cat["texts"]}
+    if PLATFORM:
+        suffix = "." + PLATFORM
+        for variant in [k for k in texts if k.endswith(suffix)]:
+            key = variant[:-len(suffix)]
+            texts[key] = _lookup(cat["texts"], base, key)
     return {"language": cat["meta"]["language"], "locale": cat["meta"]["locale"], "texts": texts}
 
 
@@ -379,7 +405,7 @@ def t(key, **params):
     """Text v aktuálním jazyce (chybí-li, anglicky; chybí-li i tam, samotný klíč)."""
     _ensure()
     texts = _catalogs.get(_current, _catalogs[BASE])["texts"]
-    v = texts.get(key, _catalogs[BASE]["texts"].get(key, key))
+    v = _lookup(texts, _catalogs[BASE]["texts"], key)
     if isinstance(v, dict):
         n = params.get("count", 0)
         v = v.get(_plural_form(_current, n)) or v.get("other", key)

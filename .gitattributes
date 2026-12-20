@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# skripty pro macOS musí mít konce řádků LF i po checkoutu na Windows
+*.command text eol=lf

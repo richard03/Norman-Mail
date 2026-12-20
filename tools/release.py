@@ -14,6 +14,12 @@ Vydání (nejdřív zvyšte VERSION ve version.py, commitněte a pushněte):
   dist\\latest.json a přes GitHub CLI (gh) založí release vX.Y.Z se soubory NormanMail.exe,
   latest.json a latest.json.sig a s překlady z languages\\*.yaml (jejich SHA-256 je v podepsaném latest.json,
   aplikace podle něj překlady stahuje a aktualizuje – viz langupdate.py) a šablonou translation-template.yaml. Bez gh (nebo s --no-publish) jen připraví soubory k ručnímu nahrání.
+
+Verze pro macOS (na Macu, až po vydání pro Windows; soukromý klíč zkopírujte do ~/.normanmail/release_key):
+    .venv/bin/python tools/release.py --macos --notes "Co je nového"
+  Sestaví dist/NormanMail.app (build.command) a dist/NormanMail-macOS-<arch>.zip, vytvoří a podepíše
+  dist/latest-macos-<arch>.json a přes gh je přidá do už existujícího release vX.Y.Z. Pro Apple Silicon
+  i Intel spusťte zvlášť na každé architektuře (nebo s Pythonem pro x86_64 pod Rosettou).
 """
 
 import argparse
@@ -92,6 +98,21 @@ def check_repo(tag):
         die(f"Verze {tag} už existuje – zvyšte VERSION ve version.py.")
 
 
+def check_repo_macos(tag):
+    """macOS se přidává k vydání, které už založilo vydání pro Windows (stejný commit, stejná verze)."""
+    if git("status", "--porcelain"):
+        die("V repozitáři jsou necommitnuté změny.")
+    git("fetch", "--quiet", "--tags", "origin")
+    if not git("ls-remote", "--tags", "origin", f"refs/tags/{tag}"):
+        die(f"Vydání {tag} zatím neexistuje – nejdřív ho založte na Windows (tools\\release.py).")
+    if git("rev-parse", "HEAD") != git("rev-parse", f"{tag}^{{commit}}"):
+        die(f"HEAD není commit vydání {tag} – přepněte se na něj (git checkout {tag}).")
+
+
+def build_macos():
+    subprocess.run(["./build.command"], cwd=ROOT, check=True)
+
+
 def build():
     pyinstaller = ROOT / ".venv" / "Scripts" / "pyinstaller.exe"
     subprocess.run([str(pyinstaller), "--noconfirm", "--clean", "NormanMail.spec"], cwd=ROOT, check=True)
@@ -133,6 +154,7 @@ def main():
     ap.add_argument("--no-build", action="store_true", help="použít už sestavený dist\\NormanMail.exe")
     ap.add_argument("--no-publish", action="store_true", help="jen připravit soubory v dist\\")
     ap.add_argument("--allow-dirty", action="store_true", help="přeskočit kontrolu repozitáře (jen na zkoušku)")
+    ap.add_argument("--macos", action="store_true", help="přidat k vydání verzi pro macOS (spouštět na Macu)")
     args = ap.parse_args()
     if args.genkey:
         return genkey()
@@ -140,6 +162,8 @@ def main():
     tag = f"v{VERSION}"
     notes = Path(args.notes_file).read_text("utf-8").strip() if args.notes_file else args.notes.strip()
     secret = load_key()
+    if args.macos:
+        return release_macos(args, tag, notes, secret)
     if not args.allow_dirty:
         check_repo(tag)
     if not args.no_build:
@@ -176,6 +200,33 @@ def main():
                     "--title", f"Norman Mail {VERSION}", "--notes", notes or f"Norman Mail {VERSION}"],
                    cwd=ROOT, check=True)
     print("Vydáno:", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
+
+
+def release_macos(args, tag, notes, secret):
+    if sys.platform != "darwin":
+        die("--macos se spouští na Macu.")
+    if not args.allow_dirty:
+        check_repo_macos(tag)
+    if not args.no_build:
+        check_google_client()
+        build_macos()
+    archive = DIST / updater.MAC_ASSET
+    if not archive.is_file():
+        die(f"{archive} neexistuje.")
+    body = manifest(archive, notes)
+    sig = ed25519.sign(secret, body)
+    if not ed25519.verify(updater.PUBLIC_KEY, body, sig):
+        die("Podpis nejde ověřit.")
+    (DIST / updater.MAC_MANIFEST).write_bytes(body)
+    (DIST / (updater.MAC_MANIFEST + ".sig")).write_text(sig.hex() + "\n", "ascii")
+    files = [str(DIST / n) for n in (updater.MAC_ASSET, updater.MAC_MANIFEST, updater.MAC_MANIFEST + ".sig")]
+    print(body.decode("utf-8"))
+    gh = shutil.which("gh")
+    if args.no_publish or args.allow_dirty or not gh:
+        print("Soubory k nahrání do release", tag, "(brew install gh pro automatické nahrání):\n  " + "\n  ".join(files))
+        return
+    subprocess.run([gh, "release", "upload", tag, *files, "--repo", updater.REPO, "--clobber"], cwd=ROOT, check=True)
+    print("Přidáno do vydání:", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
 
 
 if __name__ == "__main__":

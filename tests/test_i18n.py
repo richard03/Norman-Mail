@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -121,6 +122,30 @@ class CatalogTest(unittest.TestCase):
         for lang in ("en", "cs"):
             texts = i18n._catalogs[lang]["texts"]
             self.assertEqual(sorted(k for k in keys if k not in texts), [], f"{lang}: chybějící klíče")
+
+    def test_platform_variant(self):
+        """Na macOS má „<klíč>.macos“ přednost; bez přeložené varianty zůstane přeložený text."""
+        (self.dir / "cs.yaml").write_text('meta:\n  language: cs\nv.a: "Windows cs"\nv.a.macos: "macOS cs"\n'
+                                          'v.b: "jen Windows cs"\n', "utf-8")
+        i18n.reload()
+        base = i18n._catalogs["en"]["texts"]
+        base.update({"v.a": "Windows", "v.a.macos": "macOS", "v.b": "Windows b", "v.b.macos": "macOS b",
+                     "v.c": "Windows c", "v.c.macos": "macOS c"})
+        for platform, expected in ((None, ["Windows cs", "jen Windows cs", "Windows c"]),
+                                   ("macos", ["macOS cs", "jen Windows cs", "macOS c"])):
+            with mock.patch.object(i18n, "PLATFORM", platform):
+                i18n.set_language("cs")
+                self.assertEqual([i18n.t(k) for k in ("v.a", "v.b", "v.c")], expected)
+                texts = i18n.catalog("cs")["texts"]
+                self.assertEqual([texts[k] for k in ("v.a", "v.b", "v.c")], expected)
+
+    def test_platform_variants_are_not_missing(self):
+        """Překlad bez variant .macos (třeba z doby před verzí pro macOS) nehlásí chybějící texty."""
+        en = (Path(i18n.builtin_dir()) / "en.yaml").read_text("utf-8")
+        lines = [l for l in en.splitlines() if ".macos:" not in l]
+        (self.dir / "de.yaml").write_text("\n".join(lines).replace("language: en", "language: de", 1), "utf-8")
+        i18n.reload()
+        self.assertEqual({l["code"]: l["missing"] for l in i18n.languages()}["de"], 0)
 
     def test_resolve(self):
         i18n.reload()
