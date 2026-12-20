@@ -96,6 +96,18 @@ FILE = DATA_DIR / "accounts.json"
 FIELDS = ["name", "display_name", "email", "username", "imap_host", "imap_port", "imap_security",
           "smtp_host", "smtp_port", "smtp_security", "auth"]
 REQUIRED = ["email", "imap_host", "imap_port", "smtp_host", "smtp_port"]
+# Kam a pod jakým jménem se posílá heslo: při změně kteréhokoli z nich se uložené heslo nesmí použít.
+LOGIN_FIELDS = ("username", "imap_host", "imap_port", "imap_security", "smtp_host", "smtp_port", "smtp_security")
+
+
+def account_ref(acc) -> str:
+    """Odkaz na schránku stejný na všech počítačích (místní id se liší): přihlašovací jméno a IMAP server."""
+    user = str(acc.get("username") or acc.get("email") or "").strip().lower()
+    return f"{user}|{str(acc.get('imap_host') or '').strip().lower()}"
+
+
+def login_target(acc) -> tuple:
+    return tuple(str(acc.get(k) or "").strip().lower() for k in LOGIN_FIELDS)
 
 
 class ValidationError(Exception):
@@ -134,6 +146,12 @@ class AccountStore:
     def __init__(self):
         self._lock = threading.Lock()
         self._accounts = json.loads(FILE.read_text("utf-8")) if FILE.exists() else []
+        # on_change(removed_refs, present_refs): změna účtů uživatelem (synchronizace mezi počítači, usersync)
+        self.on_change = None
+
+    def _changed(self, before, after):
+        if self.on_change is not None:
+            self.on_change([r for r in before if r not in after], after)
 
     def _save(self):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -173,6 +191,11 @@ class AccountStore:
         full["password"] = self._get_password(full)
         return full
 
+    def find_by_ref(self, ref):
+        """Id účtu se stejnou schránkou (account_ref), nebo None."""
+        with self._lock:
+            return next((a["id"] for a in self._accounts if account_ref(a) == ref), None)
+
     def find_by_email(self, address):
         with self._lock:
             acc = next((a for a in self._accounts if a["email"].lower() == address.lower()), None)
@@ -190,18 +213,48 @@ class AccountStore:
                 self._accounts.append(record)
             else:
                 record = next(a for a in self._accounts if a["id"] == acc_id)
+            before = [account_ref(record)] if acc_id is not None else []
             record.update({k: acc[k] for k in FIELDS})
             self._set_password(record, password)
             self._save()
-            return record["id"]
+            new_id = record["id"]
+        self._changed(before, [account_ref(acc)])
+        return new_id
 
-    def delete(self, acc_id):
+    def apply_synced(self, acc_id, acc: dict):
+        """Účet z jiného počítače (synchronizace): vytvoří ho bez hesla (acc_id=None), nebo upraví nastavení.
+        Když se změnilo, kam nebo pod jakým jménem se heslo posílá, uložené heslo (token) se zahodí – uživatel
+        ho zadá znovu. Nehlásí on_change (změna nepochází od uživatele tohoto počítače). Vrací id."""
+        drop = None
+        with self._lock:
+            if acc_id is None:
+                record = {"id": uuid.uuid4().hex[:12], "password": "", "password_in_keyring": False}
+                self._accounts.append(record)
+            else:
+                record = next(a for a in self._accounts if a["id"] == acc_id)
+                if login_target(record) != login_target(acc) or record.get("auth") != acc.get("auth"):
+                    drop = record["id"] if record.get("password_in_keyring") else None
+                    record.update(password="", password_in_keyring=False)
+            record.update({k: acc[k] for k in FIELDS})
+            self._save()
+            new_id = record["id"]
+        if drop and keyring:
+            try:
+                keyring.delete_password(SERVICE, drop)
+            except Exception:
+                pass
+        return new_id
+
+    def delete(self, acc_id, synced=False):
+        """Smaže účet i jeho heslo. synced=True: smazání přišlo z jiného počítače (nehlásí on_change)."""
         with self._lock:
             acc = next((a for a in self._accounts if a["id"] == acc_id), None)
             if acc is None:
                 return
             self._accounts.remove(acc)
             self._save()
+        if not synced:
+            self._changed([account_ref(acc)], [])
         if acc.get("password_in_keyring") and keyring:
             try:
                 keyring.delete_password(SERVICE, acc_id)

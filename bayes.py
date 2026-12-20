@@ -48,10 +48,9 @@ AUTO_THRESHOLD = 0.95        # jistota pro automatické zařazení do kategorie 
 SUGGEST_THRESHOLD = 0.80     # jistota pro návrh u zprávy
 SPAM, INBOX = "spam", "inbox"
 
+# Naučené zprávy (bf_trained) a z nich počty slov (bf_tokens) jsou uživatelská data (db.USER_SCHEMA, synchronizují
+# se mezi počítači); slova nových zpráv (bf_seen) patří k cache tohoto počítače.
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS bf_tokens(token TEXT, cls TEXT, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token, cls));
-CREATE TABLE IF NOT EXISTS bf_trained(key TEXT PRIMARY KEY, cls TEXT NOT NULL, tokens TEXT, created REAL);
-CREATE INDEX IF NOT EXISTS ix_bf_trained_cls ON bf_trained(cls);
 CREATE TABLE IF NOT EXISTS bf_seen(key TEXT PRIMARY KEY, account_id TEXT, tokens TEXT, created REAL);
 """
 
@@ -235,6 +234,26 @@ def raw_tokens(raw: bytes):
         return None
 
 
+def store_trained(c, key, cls, tokens, created):
+    """Zápis naučené zprávy (v transakci): dřívější posudek té zprávy se z počtů slov odečte, nový přičte.
+    Používá ho učení i synchronizace mezi počítači (usersync), aby počty vždy odpovídaly naučeným zprávám."""
+    tokens = sorted(set(tokens))
+    remove_trained(c, key)
+    c.executemany("""INSERT INTO bf_tokens(token, cls, n) VALUES(?, ?, 1)
+                     ON CONFLICT(token, cls) DO UPDATE SET n=n+1""", [(t, cls) for t in tokens])
+    c.execute("INSERT INTO bf_trained(key, cls, tokens, created) VALUES(?, ?, ?, ?)",
+              (key, cls, json.dumps(tokens, ensure_ascii=False), created))
+
+
+def remove_trained(c, key):
+    """Zapomene naučenou zprávu (v transakci) i s jejími slovy."""
+    row = c.execute("SELECT cls, tokens FROM bf_trained WHERE key=?", (key,)).fetchone()
+    if row:
+        c.executemany("UPDATE bf_tokens SET n=MAX(n-1, 0) WHERE token=? AND cls=?",
+                      [(t, row[0]) for t in json.loads(row[1] or "[]")])
+        c.execute("DELETE FROM bf_trained WHERE key=?", (key,))
+
+
 # --------------------------------------------------------------------------
 # Filtr (úložiště v databázi aplikace)
 # --------------------------------------------------------------------------
@@ -305,19 +324,11 @@ class BayesFilter:
     # ---- učení
     def train(self, key, tokens, cls) -> bool:
         """Naučí zprávu jako třídu. Pokud už byla naučená jako jiná třída, posudek se přehodí."""
-        tokens = sorted(tokens)
-
         def tx(c):
-            row = c.execute("SELECT cls, tokens FROM bf_trained WHERE key=?", (key,)).fetchone()
+            row = c.execute("SELECT cls FROM bf_trained WHERE key=?", (key,)).fetchone()
             if row and row[0] == cls:
                 return False
-            if row:
-                c.executemany("UPDATE bf_tokens SET n=MAX(n-1, 0) WHERE token=? AND cls=?",
-                              [(t, row[0]) for t in json.loads(row[1] or "[]")])
-            c.executemany("""INSERT INTO bf_tokens(token, cls, n) VALUES(?, ?, 1)
-                             ON CONFLICT(token, cls) DO UPDATE SET n=n+1""", [(t, cls) for t in tokens])
-            c.execute("INSERT OR REPLACE INTO bf_trained VALUES(?, ?, ?, ?)",
-                      (key, cls, json.dumps(tokens, ensure_ascii=False), time.time()))
+            store_trained(c, key, cls, tokens, time.time())
             return True
         return self.db._tx(tx)
 

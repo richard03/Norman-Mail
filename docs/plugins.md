@@ -164,7 +164,7 @@ spuštění aplikace
  ├─ zámek jediné instance
  ├─ plugins.startup()          ← databáze, účty ani jazyk ještě NEJSOU načtené
  │    ├─ import plugin.py a setup(ctx) každého povoleného pluginu (nejvýš 60 s na plugin)
- │    └─ výměna souborů připravených pluginy (import_database / stage_file)
+ │    └─ výměna souborů připravených pluginy (stage_file)
  ├─ načtení jádra (databáze, účty, jazyk)
  ├─ událost "ready"            ← databáze je otevřená, synchronizace ještě neběží (nejvýš 60 s)
  ├─ synchronizace a okno aplikace
@@ -175,8 +175,8 @@ spuštění aplikace
       └─ instalace aktualizace / restart
 ```
 
-- **`setup(ctx)`** běží dřív, než aplikace otevře databázi a načte `accounts.json`. Je to jediný okamžik, kdy plugin
-  může soubory datové složky měnit přímo (např. stáhnout novější `accounts.json` a zapsat ho). Okno aplikace
+- **`setup(ctx)`** běží dřív, než aplikace otevře databázi a načte účty. Hodí se na přípravu (stažení dat ze
+  serveru, které plugin po `ready` sloučí přes `ctx.import_user_data`). Okno aplikace
   v tu chvíli ještě není vidět, proto `setup` zdržuje spuštění. Síťové operace v něm omezte vlastním timeoutem.
   Po 60 s ho aplikace přestane čekat a plugin označí jako `error`.
 - **`ready`** a **`shutdown`** se volají synchronně a s limitem 60 s. Ostatní události, akce a
@@ -245,9 +245,10 @@ jsou tajné údaje se jménem `setting:<key>`.
 
 | Metoda | Popis |
 |---|---|
-| `ctx.export_database(dest, key=None)` | konzistentní kopie databáze, viz [Databáze](#databáze) |
-| `ctx.import_database(src, key=None)` | připraví výměnu databáze za `src` |
-| `ctx.stage_file(relpath, src)` | připraví výměnu souboru datové složky |
+| `ctx.export_user_data(dest, key, since=None)` | uživatelská data do šifrovaného souboru, vrací kurzor. Viz [Synchronizace uživatelských dat](#synchronizace-uživatelských-dat) |
+| `ctx.import_user_data(src, key)` | sloučí uživatelská data z jiného počítače, vrací souhrn |
+| `ctx.derive_key(passphrase, salt)` | 32bajtový klíč z hesla (scrypt) pro export a import |
+| `ctx.stage_file(relpath, src)` | připraví výměnu souboru datové složky (ne databáze, účtů ani klíče) |
 | `ctx.restart()` | zavře okno a spustí aplikaci znovu (jen po `ready`) |
 | `ctx.database` | otevřená databáze (`db.Database`) po `ready`, jinak `None` |
 | `ctx.app` | modul `app` (jádro aplikace) po `ready`, jinak `None` |
@@ -278,9 +279,11 @@ Obsluha dostane jeden argument `event` s údaji jako atributy (`event.account_id
 | `messages_stored` | synchronizace uložila do databáze zprávy, které tam ještě nebyly (nové zprávy i postupně dohrávaná historie) | `account_id`, `folder`, `messages` (seznam slovníků s hlavičkami: `uid`, `subject`, `from`, `to`, `date`, `message_id`, `seen`…; **struktura není stabilní**) |
 | `sync_cycle` | skončil jeden cyklus synchronizace (zhruba každých 30 s, při dohrávání historie častěji) | `full` (bool): cyklus prošel všechny složky |
 | `config_changed` | uživatel uložil nastavení **tohoto** pluginu | `values` (hodnoty bez hesel), `changed` (seznam změněných klíčů včetně hesel) |
+| `user_data_changed` | změnila se uživatelská data, která se synchronizují (nastavení, účty, pravidla, ToDo, naučený filtr…), ať už přes rozhraní, nebo samotnou aplikací. Přichází po 3 s klidu, jednou za sérii změn. Import z jiného počítače ji nevyvolá. | — |
 
-Událost `api_call` je hrubá, ale spolehlivá zpráva o tom, že uživatel něco změnil. Plugin pro synchronizaci
-podle ní pozná, že má co odeslat. `path` (např. `/api/categories/notifications/rules`) říká, co se změnilo.
+Plugin pro synchronizaci pozná, že má co odeslat, podle `user_data_changed`. Na rozdíl od `api_call` zachytí
+i změny, které udělá aplikace sama (naučení filtru, konec odložení), a nehlásí přesuny zpráv, které se
+nesynchronizují.
 
 ---
 
@@ -341,151 +344,181 @@ hlášení. Průběh hlaste přes `ctx.set_status` – obrazovka pluginu se při
 
 | Soubor / složka | Obsah | Synchronizovat? |
 |---|---|---|
-| `mailer.db` (+ `-wal`, `-shm`) | šifrovaná databáze (SQLCipher): cache zpráv, **nastavení aplikace**, pravidla (spam, Nedůležité, Notifikace, složky), konfigurace složek, ToDo, odložení, ruční zařazení, kontakty, naučený bayesovský filtr | ano, jen přes `export_database` / `import_database` |
-| `accounts.json` | účty (servery, porty, jména) a jejich `id`, na které odkazuje databáze | ano, vždy spolu s databází |
+| `userdata.db` (+ `-wal`, `-shm`) | **uživatelská data** (šifrovaná, SQLCipher): nastavení aplikace, pravidla Spamu, Nedůležitých a Notifikací, složky aplikace a jejich pravidla, ToDo, tag Vyřešený úkol, ruční zařazení zpráv, odložené zprávy, naučený bayesovský filtr | ano, přes `export_user_data` / `import_user_data` |
+| `accounts.json` | účty (servery, porty, jména), hesla ne | ano, je součástí `export_user_data` |
+| `mailer.db` (+ `-wal`, `-shm`) | **cache tohoto počítače** (šifrovaná): hlavičky a těla zpráv, stav synchronizace se servery, kontakty, zařazení, které si aplikace odvodila sama | **ne**: po smazání se znovu stáhne ze serverů |
 | `window.json` | poloha okna a šířky sloupců | ne (patří k obrazovce) |
 | `languages/` | překlady uživatele | volitelně |
 | `google_client.json` | vlastní OAuth klient Googlu (jen pokud ho uživatel zadal) | volitelně |
-| `mailer.key` | polovina klíče k databázi (portable režim / bez klíčenky) | **nikdy** |
+| `mailer.key` | polovina klíče k databázím (portable režim / bez klíčenky) | **nikdy** |
 | `plugins/`, `plugins.json`, `plugin-data/`, `plugin-staging/` | pluginy, jejich povolení, nastavení a data | ne (pluginy se nesmí povolovat samy) |
 | `webview/` | data prohlížeče okna | ne |
 
+Obě databáze jsou zašifrované klíčem, který je **na každém počítači jiný**, takže samotné soubory na jiný
+počítač kopírovat nejde. Nastavení počítače (`auto_update`) zůstává v `userdata.db`, ale nesynchronizuje se.
+
 **Hesla a tokeny k účtům** nejsou v souborech, ale v klíčence počítače (služba `Mailer`, položka = `id` účtu).
-Po přenesení `accounts.json` na jiný počítač proto účty hesla nemají a uživatel je zadá znovu v Nastavení → Účty.
-Totéž platí pro přihlášení přes Google. Plugin může hesla přenášet sám (má přístup ke klíčence přes `keyring`),
-ale musí je pak chránit vlastním šifrováním. Doporučujeme to nedělat bez výslovného souhlasu uživatele.
+Synchronizace je **nepřenáší nikdy**. Účet, který přijde z jiného počítače, vznikne bez hesla a uživatel ho zadá
+v Nastavení → Účty (u Googlu se znovu přihlásí).
 
-### Databáze
-
-Databáze je zašifrovaná klíčem, který je **na každém počítači jiný** (náhodný klíč v klíčence, nebo
-`mailer.key`). Samotný soubor `mailer.db` proto na jiný počítač kopírovat nejde. Plugin k tomu má dvě funkce:
+### Synchronizace uživatelských dat
 
 ```python
-ok = ctx.export_database(dest, key=sync_key)   # key: 32 bajtů, nebo None = nešifrovaný soubor
-ctx.import_database(src, key=sync_key)         # přešifruje klíčem tohoto počítače a připraví výměnu
+key = ctx.derive_key(passphrase, salt)                  # 32 bajtů; salt uložte vedle dat (např. na serveru)
+cursor = ctx.export_user_data(out, key)                 # všechno
+cursor = ctx.export_user_data(out, key, since=cursor)   # jen změny od minulého exportu
+summary = ctx.import_user_data(incoming, key)           # sloučení dat z jiného počítače
 ```
 
-- `export_database` vytvoří konzistentní kopii (`sqlcipher_export`) i za běhu aplikace. Zápisy během exportu
-  počkají, takže u velké databáze může trvat pár sekund. Jde volat i v `setup` (databáze ještě není otevřená),
-  když databáze neexistuje (první spuštění), vrátí `False`. Soubor vzniká jako `dest.part` a přejmenuje se, až je
-  hotový.
-- `import_database` soubor otevře, ověří (`PRAGMA quick_check`, tabulky Norman Mail) a uloží ho přešifrovaný
-  do `plugin-staging`. **Vymění se při příštím spuštění**, a pokud byl import zavolán v `setup`, tak ještě během
-  tohoto spuštění (hned po `setup` všech pluginů, před otevřením databáze). Dosavadní databáze zůstane jako
-  `mailer.db.bak` (předchozí záloha se přepíše). Špatný klíč nebo poškozený soubor vyvolá `ctx.PluginError`
-  a nic se nevymění.
-- Klíč `key` je 32 náhodných bajtů. Odvoďte ho z hesla uživatele (např. `hashlib.scrypt(heslo, salt=…, n=2**14,
-  r=8, p=1, dklen=32)`), heslo pro synchronizaci si nechte zadat do pole typu `password` a sůl uložte vedle
-  synchronizovaných dat. `key=None` vytvoří nešifrovaný soubor s celou poštou, ten neposílejte nikam, kam
-  nemá přístup jen uživatel.
-- Databáze obsahuje i cache těl zpráv (až desítky MB až GB). Zvažte kompresi (`gzip`, `zlib`) a přenos jen při
-  změně (porovnání otisku nebo `ctx.database.version` se nehodí, mění se i se synchronizací pošty).
-- Schéma databáze se s verzemi aplikace rozšiřuje. Starší databázi novější aplikace sama převede, novější
-  databáze ve starší aplikaci ale nemusí fungovat. Synchronizujte jen mezi stejnými verzemi
-  (`ctx.app_version` uložte k datům a při rozdílu import odmítněte nebo uživatele upozorněte).
+Obojí jde volat až po `ready`, nejlépe z časovače, akce nebo `run_in_background` (ne z obsluhy `ready`, ta má
+limit 60 s).
+
+**Jak se slučuje.** Každý záznam (jedno nastavení, jedno pravidlo, jedna složka, jedno ToDo, jedna naučená
+zpráva, jeden účet…) má klíč, který je stejný na všech počítačích, a razítko poslední změny. Při importu
+u každého záznamu vyhraje novější změna. Smazání se pamatuje (náhrobek), takže se smazaný záznam nevrátí ze
+starší kopie. Razítka dávají hybridní hodiny: změna udělaná po importu má vždy novější razítko než všechno
+importované, i když hodiny počítače jdou pozadu. Výsledek proto nezávisí na pořadí ani opakování importů:
+dva počítače, které si vymění soubory, mají stejná data. Import nikdy nepřepíše celá data, jen jednotlivé
+záznamy, a stará kopie nic novějšího nepřepíše.
+
+**Co soubor obsahuje.** Nastavení (kromě nastavení počítače), účty bez hesel, pravidla Spamu, Nedůležitých
+a Notifikací, složky aplikace s pravidly, ToDo, Vyřešené, ruční zařazení, odložení a naučený filtr. Účty se
+odkazují schránkou (přihlašovací jméno + IMAP server), složky aplikace názvem, takže místní `id` se mezi
+počítači liší a nevadí to. **Naučený filtr obsahuje slova ze zpráv**, soubor je proto vždy šifrovaný.
+
+**`export_user_data(dest, key, since=None)`**
+
+- Zapíše soubor `dest` (vzniká jako `dest.part` a přejmenuje se, až je hotový): databáze SQLCipher
+  (AES-256, HMAC každé stránky) zašifrovaná klíčem `key`. Bez klíče ho nejde přečíst ani nepozorovaně změnit.
+- `since=None` exportuje všechno (i náhrobky). S kurzorem z předchozího exportu jen záznamy změněné od té doby
+  (vlastní i převzaté z jiných počítačů). Vrací nový kurzor (text, uložte si ho).
+- Soubor bývá malý (kilobajty až jednotky MB s naučeným filtrem). Cache pošty v něm není.
+
+**`import_user_data(src, key)`** vrací souhrn:
+
+```python
+{"applied": 12,            # použité záznamy
+ "unchanged": 340,         # tady už byly stejné nebo novější
+ "skipped": [{"section": "folder_rules", "key": "…", "reason": "unknown folder"}],
+ "settings": {"language": "cs"},   # změněná nastavení
+ "device": "…", "app_version": "1.2.0"}            # odkud soubor je
+```
+
+- Každý záznam se ověří stejně, jako kdyby ho zadal uživatel: typy a povolené hodnoty nastavení, nenainstalovaný
+  jazyk, podmínky pravidel, kategorie, server účtu (u účtu Google vždy servery Gmailu)… Neplatný záznam se
+  přeskočí, ostatní se použijí.
+- Záznam, který tu zatím nejde použít (pravidlo složky, která ještě nepřišla), se přeskočí a použije se při
+  dalším importu, ve kterém bude. Proto občas (např. jednou denně) exportujte a importujte všechno (`since=None`).
+- Když se u účtu z jiného počítače změnilo, kam nebo pod jakým jménem se přihlašuje (servery, porty,
+  zabezpečení, jméno, způsob přihlášení), uložené heslo se na tomto počítači **zahodí**. Heslo se tak nikdy
+  nepošle na server, který určil soubor.
+- Smazaný účet se smaže i s cache. Změny se v rozhraní projeví hned, synchronizace pošty se spustí.
+- Špatný klíč, poškozený soubor nebo soubor z novější verze formátu vyvolá `ctx.PluginError` a nic se nezmění.
+- Import nevyvolá `user_data_changed`, `settings_changed` ani `accounts_changed`. Převzaté změny se tak
+  neposílají zpátky jako vlastní. V dalším přírůstkovém exportu ale budou, takže je dostanou i další počítače.
+
+**Klíč.** `ctx.derive_key(passphrase, salt)` odvodí klíč z hesla pro synchronizaci (scrypt, n=2^15, r=8, p=1).
+Heslo si nechte zadat do pole typu `password` v nastavení pluginu. Sůl (aspoň 8 bajtů, náhodná, např.
+`secrets.token_bytes(16)`) vytvořte jednou a uložte vedle synchronizovaných dat, aby ji našly všechny počítače.
 
 ### Výměna souborů při spuštění
 
-Soubory, které má aplikace za běhu otevřené nebo načtené (`accounts.json`, databáze, překlady), plugin nesmí
-přepsat přímo. Aplikace by je při ukončení přepsala zpátky, nebo by si je rozbila. Za běhu je plugin proto jen
-**připraví**:
+Soubory, které má aplikace za běhu načtené (např. překlady), plugin nesmí přepsat přímo. Aplikace by je
+při ukončení přepsala zpátky. Za běhu je plugin proto jen **připraví**:
 
 ```python
-ctx.stage_file("accounts.json", downloaded_bytes)      # bajty, nebo cesta k souboru
-ctx.stage_file("languages/de.yaml", Path("…/de.yaml"))
+ctx.stage_file("languages/de.yaml", Path("…/de.yaml"))  # bajty, nebo cesta k souboru
 ctx.restart()                                           # nebo nechat na příští spuštění
 ```
 
-- Cesta je relativní k datové složce. Zakázané jsou `mailer.db*` (na ni je `import_database`), `mailer.key`,
-  `plugins…`, `plugin-data`, `plugin-staging`, `webview`, soubory `*.lock` a cesty s `..` nebo absolutní.
+- Cesta je relativní k datové složce. Zakázané jsou databáze (`mailer.db*`, `userdata.db*`), `accounts.json`
+  (obojí jen přes `import_user_data`, který každý záznam ověří), `mailer.key`, `plugins…`, `plugin-data`,
+  `plugin-staging`, `webview`, soubory `*.lock` a cesty s `..` nebo absolutní.
 - Připravené soubory se vymění při příštím spuštění před načtením jádra. Dosavadní soubor zůstane jako
   `<název>.bak`. Nastavení → Pluginy ukazuje, co čeká na výměnu, a nabízí restart.
-- V `setup` můžete soubory zapisovat i přímo (aplikace je ještě nenačetla). Kvůli jednotnosti a zálohám se ale
-  doporučuje `stage_file` / `import_database`, které se v `setup` vymění hned po `setup` všech pluginů.
 
 ### Doporučený postup pro plugin pro synchronizaci
 
+Každý počítač má na serveru vlastní soubor (`<počítač>.nmsync`) a čte soubory ostatních. Nic se nepřepisuje,
+takže dva počítače zapnuté zároveň si nepřekážejí.
+
 ```python
-import gzip, hashlib, json, shutil, time
+import json, secrets, socket
 
 def setup(ctx):
+    me = socket.gethostname()
+    state_file = ctx.data_dir / "state.json"
+
     def remote():                        # vaše úložiště: WebDAV, sdílená složka, S3…
         ...
 
-    def sync_key():
+    def state():
+        return json.loads(state_file.read_text()) if state_file.exists() else {}
+
+    def key():
         pw = ctx.setting("passphrase")
         if not pw:
             return None
-        return hashlib.scrypt(pw.encode(), salt=b"norman-sync:" + ctx.id.encode(), n=2**14, r=8, p=1, dklen=32)
+        salt = remote().read_bytes("salt")
+        if salt is None:
+            salt = secrets.token_bytes(16)
+            remote().write_bytes("salt", salt)
+        return ctx.derive_key(pw, salt)
 
-    # 1) Při spuštění: je na serveru novější stav, než jaký tento počítač naposledy viděl? Stáhnout a vyměnit
-    #    ještě před otevřením databáze.
-    def pull():
-        key = sync_key()
-        if key is None:
+    def sync(full=False):
+        k = key()
+        if k is None:
             ctx.set_status("Nastavte heslo pro synchronizaci", "error")
             return
-        meta = remote().read_meta()                         # {"revision": …, "app_version": …, "computer": …}
-        last = json.loads((ctx.data_dir / "state.json").read_text()) if (ctx.data_dir / "state.json").exists() else {}
-        if not meta or meta["revision"] == last.get("revision"):
-            return
-        if meta["app_version"] != ctx.app_version:
-            ctx.log.warning("Data jsou z verze %s, tato aplikace je %s – přeskakuji", meta["app_version"], ctx.app_version)
-            return
-        tmp = ctx.data_dir / "incoming.db"
-        with gzip.open(remote().download("mailer.db.gz"), "rb") as src, open(tmp, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        ctx.import_database(tmp, key)                       # vymění se hned po setup
-        ctx.stage_file("accounts.json", remote().download_bytes("accounts.json"))
-        (ctx.data_dir / "state.json").write_text(json.dumps({"revision": meta["revision"]}))
+        st = state()
+        # 1) převzít změny ostatních počítačů (jen soubory, které se od minula změnily)
+        for name, etag in remote().list("*.nmsync"):
+            if name != f"{me}.nmsync" and (full or st.get(name) != etag):
+                path = ctx.data_dir / "incoming.nmsync"
+                remote().download(name, path)
+                summary = ctx.import_user_data(path, k)
+                ctx.log.info("%s: %s", name, summary)
+                st[name] = etag
+        # 2) odeslat vlastní stav (celý: soubor nahrazuje předchozí soubor tohoto počítače)
+        out = ctx.data_dir / "outgoing.nmsync"
+        ctx.export_user_data(out, k)
+        remote().upload(out, f"{me}.nmsync")
+        state_file.write_text(json.dumps(st))
+        ctx.set_status("Synchronizováno", "ok")
 
-    # 2) Odeslání: po změnách (api_call) nejvýš jednou za interval a při zavření aplikace.
-    dirty = {"value": False}
+    def safe_sync(full=False):
+        try:
+            sync(full)
+        except Exception as e:                       # bez sítě aplikace běží dál
+            ctx.log.exception("Synchronizace se nepovedla")
+            ctx.set_status(f"Synchronizace se nepovedla: {e}", "error")
 
-    @ctx.on("api_call")
+    @ctx.on("ready")
+    def ready(event):
+        ctx.run_in_background(safe_sync, True)       # ne přímo: ready má limit 60 s
+
+    @ctx.on("user_data_changed")
     def changed(event):
-        dirty["value"] = True
+        safe_sync()
 
-    def push():
-        key = sync_key()
-        if key is None:
-            return
-        out = ctx.data_dir / "outgoing.db"
-        if not ctx.export_database(out, key):
-            return
-        ...                                                  # gzip, nahrát, zapsat meta s novou revizí
-        dirty["value"] = False
-        ctx.set_status("Odesláno " + time.strftime("%H:%M"), "ok")
-
-    try:
-        pull()
-    except Exception as e:                                   # bez sítě aplikace musí naběhnout
-        ctx.log.exception("Stažení se nepovedlo")
-        ctx.set_status(f"Stažení se nepovedlo: {e}", "error")
-
-    ctx.every(ctx.setting("interval", 15) * 60, lambda: dirty["value"] and push())
-
-    @ctx.on("shutdown")
-    def on_exit(event):
-        if ctx.setting("on_exit", True) and dirty["value"]:
-            push()
+    ctx.every(5 * 60, safe_sync)                     # změny z ostatních počítačů
 
     @ctx.action("sync_now")
     def sync_now():
-        push()
-        return "Odesláno"
+        sync(full=True)
+        return "Synchronizováno"
 ```
 
 Na co pamatovat:
 
-- **Konflikty:** obě kopie databáze se mohou změnit nezávisle (dva počítače zapnuté zároveň). Databáze se
-  vyměňuje celá, nespojuje se. Plugin musí rozhodnout, která kopie vyhraje (revize, čas, dotaz na uživatele),
-  a nikdy nesmí potichu přepsat novější data starší kopií.
-- **Cache pošty** se po výměně databáze sama srovná se serverem při první synchronizaci. Výměna tak nikdy
-  nepřijde o zprávy na serveru, jen o místní údaje z vyměněné kopie (pravidla, ToDo…).
-- **`accounts.json` a databáze patří k sobě** (databáze odkazuje na `id` účtů). Vyměňujte je vždy společně.
-- **Pořadí:** stahujte v `setup` (před otevřením databáze), odesílejte z časovače, akce nebo `shutdown`. Odeslání
-  v `shutdown` zdrží ukončení aplikace (limit 60 s), během něj ale okno už není vidět.
+- **Celý soubor, nebo přírůstky:** v příkladu každý počítač nahrává celý svůj stav (malý soubor, nejjednodušší).
+  Při velkém naučeném filtru můžete nahrávat přírůstky (`since=cursor`) jako další soubory a občas je nahradit
+  celým exportem.
+- **Cache pošty se nepřenáší.** Na novém počítači se pošta stáhne ze serverů, pravidla, složky aplikace, ToDo
+  a další uživatelská data přijdou ze synchronizace.
+- **Verze aplikace:** formát souboru je stabilní. Novější aplikace starší soubor přečte. Záznamy, kterým
+  starší aplikace nerozumí (nová sekce, nové nastavení), přeskočí a použije je až po aktualizaci. Formát,
+  který aplikace nezná, odmítne (`PluginError`).
 
 ---
 
@@ -535,10 +568,12 @@ Na co pamatovat:
   plugin výslovně povolí (s upozorněním) a že se po změně souborů nenačte bez nového souhlasu.
 - Plugin se nesmí povolovat sám ani povolovat jiné pluginy (`plugins.json`, `plugins/` nejsou přístupné přes
   `stage_file`). Technicky by mohl, protože má přístup k souborům, ale takový plugin je škodlivý.
+- Data z jiného počítače jsou pro aplikaci nedůvěryhodná: `import_user_data` je dešifruje (špatný klíč nebo
+  změněný soubor se odmítne), ověří každý záznam a hesla k účtům nikdy nepošle na server, který určil soubor.
 - Do rozhraní aplikace se nedostane žádný kód pluginu. Texty z manifestu se vkládají jako prostý text a odkaz
   `homepage` se otevírá ve výchozím prohlížeči (jen `http`/`https`).
-- Data, která plugin posílá mimo počítač (databáze s poštou, `accounts.json`), musí šifrovat klíčem, který
-  zná jen uživatel. Server pro synchronizaci by neměl mít přístup k obsahu.
+- Data, která plugin posílá mimo počítač, musí být šifrovaná klíčem, který zná jen uživatel. `export_user_data`
+  šifruje vždy. Server pro synchronizaci k obsahu přístup nemá, vidí jen velikost souborů a čas změny.
 - Pluginy se automaticky neaktualizují. Novou verzi plugin nainstaluje uživatel (nebo instalátor pluginu)
   a v Nastavení ji znovu povolí.
 
@@ -551,4 +586,4 @@ Na co pamatovat:
 - Nekompatibilní změna zvýší `API_VERSION`. Plugin s `"api"` vyšším, než aplikace zná, se nenačte (stav
   `incompatible`). Pokud plugin potřebuje funkci přidanou v některé verzi aplikace, uveďte `min_app_version`.
 - `ctx.app`, `ctx.database`, struktura zpráv v `messages_stored` a tabulky databáze jsou vnitřní a mohou se
-  měnit s každou verzí aplikace.
+  měnit s každou verzí aplikace. Formát souboru `export_user_data` je stabilní (verze formátu v souboru).

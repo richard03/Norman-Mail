@@ -7,7 +7,7 @@ uživatel nepovolí znovu (nikdo mu tak nepodstrčí jiný kód).
 
 Průběh (viz main.py):
   1. startup()  – před otevřením databáze: načtení povolených pluginů, setup(ctx), použití odložených souborů
-                  (ctx.import_database, ctx.stage_file) – databáze ani účty ještě nejsou načtené;
+                  (ctx.stage_file) – databáze ani účty ještě nejsou načtené;
   2. ready(app) – jádro je načtené, synchronizace ještě neběží: událost „ready“;
   3. za běhu    – události (emit), filtry (apply_filter), akce a nastavení z rozhraní;
   4. shutdown() – po zavření okna: událost „shutdown“ (databáze je ještě otevřená).
@@ -53,14 +53,16 @@ LOG_NAME = "plugin.log"   # ctx.log a chyby pluginu (v data_dir pluginu)
 LOG_MAX = 1024 * 1024     # větší log se při spuštění odsune jako plugin.log.1
 
 EVENTS = ("ready", "shutdown", "settings_changed", "accounts_changed", "api_call", "messages_stored",
-          "sync_cycle", "config_changed")
+          "sync_cycle", "config_changed", "user_data_changed")
 SYNC_EVENTS = ("ready", "shutdown")  # ostatní události dostává plugin ve vlastním vlákně (nebrzdí aplikaci)
 FILTERS = ("before_send",)
 FIELD_TYPES = ("text", "password", "number", "checkbox", "select")
-DB_NAME = "mailer.db"
-# soubory a složky v datové složce, které ctx.stage_file vyměnit nesmí (databáze jen přes import_database)
+# soubory a složky v datové složce, které ctx.stage_file vyměnit nesmí: databáze (uživatelská data jen přes
+# ctx.import_user_data, které ověří každý záznam), klíč databáze a účty (u nich hlídá import, aby se uložené
+# heslo neposlalo na jiný server)
 PROTECTED = {"plugins", "plugins.json", "plugin-data", "plugin-staging", "plugin-starting", "webview",
-             "mailer.key", DB_NAME, DB_NAME + "-wal", DB_NAME + "-shm", DB_NAME + "-journal"}
+             "mailer.key", "accounts.json", "accounts.tmp"}
+PROTECTED_PREFIXES = ("mailer.db", "userdata.db")
 
 log = logging.getLogger("mailer.plugins")
 
@@ -504,17 +506,24 @@ class Context:
         """Otevřená databáze (db.Database) po události ready, jinak None. Vnitřní rozhraní."""
         return _app.database if _app is not None else None
 
-    def export_database(self, dest, key=None) -> bool:
-        """Konzistentní kopie databáze do souboru dest, zašifrovaná klíčem key (32 bajtů), nebo nešifrovaná
-        (key=None). Jde volat kdykoli (i v setup, kdy aplikace databázi ještě neotevřela).
-        Vrací False, když databáze zatím neexistuje."""
-        return export_database(dest, key)
+    def export_user_data(self, dest, key, since=None) -> str:
+        """Uživatelská data (nastavení, účty bez hesel, pravidla, složky aplikace, ToDo, tagy, odložení, naučený
+        filtr) do souboru dest zašifrovaného klíčem key (32 bajtů). since: kurzor z předchozího exportu = jen
+        změny od té doby. Vrací kurzor pro příští export. Jen po ready. Viz docs/plugins.md."""
+        return _app_call("export_user_data", dest, key, since)
 
-    def import_database(self, src, key=None):
-        """Připraví výměnu databáze za soubor src (zašifrovaný klíčem key, nebo nešifrovaný). Ověří ho,
-        přešifruje klíčem tohoto počítače a uloží stranou; vymění se při příštím spuštění (v setup hned
-        po setup všech pluginů). Dosavadní databáze zůstane jako mailer.db.bak."""
-        stage_database(src, key, self.id)
+    def import_user_data(self, src, key) -> dict:
+        """Sloučí uživatelská data ze souboru src (z export_user_data jiného počítače): u každého záznamu vyhraje
+        novější změna. Vrací souhrn (applied, unchanged, skipped, settings…). Jen po ready."""
+        return _app_call("import_user_data", src, key)
+
+    def derive_key(self, passphrase, salt) -> bytes:
+        """32bajtový klíč z hesla (scrypt) – pro export_user_data / import_user_data."""
+        import usersync
+        try:
+            return usersync.derive_key(passphrase, salt)
+        except usersync.SyncError as e:
+            raise PluginError(str(e))
 
     def stage_file(self, relpath, src):
         """Připraví výměnu souboru datové složky (např. accounts.json) – src je cesta nebo bajty. Použije se
@@ -583,86 +592,16 @@ def delete_secret(plugin_id, name):
             _write_json(_secrets_file(plugin_id), data)
 
 
-# ---------------------------------------------------------------------------------------------- databáze
+# ---------------------------------------------------------------------------------------------- uživatelská data
 
-def _key_clause(key) -> str:
-    if key is None:
-        return "''"  # nešifrovaný soubor
-    if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
-        raise PluginError("database key must be 32 bytes (or None for an unencrypted file)")
-    import db
-    return db._key_sql(bytes(key))
-
-
-def _export(conn, dest: Path, key):
-    clause = _key_clause(key)
-    conn.execute(f"ATTACH DATABASE ? AS plugin_export KEY {clause}", (str(dest),))
+def _app_call(name, *args):
+    if _app is None:
+        raise PluginError(f"{name}() is available after the ready event")
+    import usersync
     try:
-        conn.execute("SELECT sqlcipher_export('plugin_export')")
-    finally:
-        conn.execute("DETACH DATABASE plugin_export")
-
-
-def export_database(dest, key=None) -> bool:
-    import db
-    dest = Path(dest)
-    _key_clause(key)  # ověřit dřív, než se něco otevře
-    tmp = dest.with_name(dest.name + ".part")
-    tmp.unlink(missing_ok=True)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if _app is not None:
-        database = _app.database
-        with database._lock:
-            _export(database._conn, tmp, key)
-    else:
-        if not db.DB_FILE.exists():
-            return False
-        conn = db.sqlite3.connect(str(db.DB_FILE), isolation_level=None, timeout=10)
-        try:
-            if not db._is_plain(db.DB_FILE):
-                import dbkey
-                conn.execute(f"PRAGMA key = {db._key_sql(dbkey.get_key())}")
-            _export(conn, tmp, key)
-        finally:
-            conn.close()
-    os.replace(tmp, dest)
-    return True
-
-
-def stage_database(src, key, plugin_id):
-    """Ověří databázi src a přešifruje ji klíčem tohoto počítače do složky pro výměnu."""
-    import db
-    import dbkey
-    src = Path(src)
-    if not src.is_file():
-        raise PluginError(f"{src} does not exist")
-    clause = _key_clause(key)
-    STAGING.mkdir(parents=True, exist_ok=True)
-    staged = STAGING / f"{DB_NAME}.{secrets.token_hex(6)}"
-    conn = db.sqlite3.connect(str(src), isolation_level=None, timeout=10)
-    try:
-        if key is not None:
-            conn.execute(f"PRAGMA key = {clause}")
-        try:
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            check = conn.execute("PRAGMA quick_check").fetchone()[0]
-        except db.sqlite3.DatabaseError as e:
-            raise PluginError(f"cannot read the database (wrong key?): {e}")
-        if not {"meta", "messages"} <= tables:
-            raise PluginError("not a Norman Mail database")
-        if check != "ok":
-            raise PluginError(f"the database is damaged: {check}")
-        conn.execute(f"ATTACH DATABASE ? AS plugin_import KEY {db._key_sql(dbkey.get_key())}", (str(staged),))
-        try:
-            conn.execute("SELECT sqlcipher_export('plugin_import')")
-        finally:
-            conn.execute("DETACH DATABASE plugin_import")
-    except BaseException:
-        staged.unlink(missing_ok=True)
-        raise
-    finally:
-        conn.close()
-    _add_staged(DB_NAME, staged, plugin_id)
+        return getattr(_app, name)(*args)
+    except usersync.SyncError as e:
+        raise PluginError(str(e))
 
 
 # ---------------------------------------------------------------------------------------------- výměna souborů
@@ -671,9 +610,10 @@ def _check_relpath(relpath) -> str:
     rel = Path(str(relpath).replace("\\", "/"))
     if rel.is_absolute() or not rel.parts or any(p in ("", ".", "..") for p in rel.parts) or ":" in str(relpath):
         raise PluginError(f"invalid path {relpath!r} (must be relative to the data folder)")
-    if rel.parts[0] in PROTECTED or rel.name.endswith(".lock"):
+    if rel.parts[0] in PROTECTED or rel.parts[0].startswith(PROTECTED_PREFIXES) or rel.name.endswith(".lock"):
         raise PluginError(f"{relpath!r} cannot be replaced by a plugin"
-                          + (" (use import_database)" if rel.parts[0].startswith(DB_NAME) else ""))
+                          + (" (use import_user_data)" if rel.parts[0].startswith(PROTECTED_PREFIXES[1:])
+                             or rel.parts[0] == "accounts.json" else ""))
     return rel.as_posix()
 
 
@@ -704,15 +644,9 @@ def staged_changes() -> list:
 
 
 def _backup(path: Path):
-    """Dosavadní soubor → <název>.bak (předchozí záloha se přepíše). U databáze i soubory -wal / -shm."""
-    names = [path] + ([path.with_name(path.name + s) for s in ("-wal", "-shm", "-journal")]
-                      if path.name == DB_NAME else [])
-    bak = path.with_name(path.name + ".bak")
-    for old in [bak] + [bak.with_name(bak.name + s) for s in ("-wal", "-shm", "-journal")]:
-        old.unlink(missing_ok=True)
-    for p in names:
-        if p.exists():
-            os.replace(p, bak.with_name(bak.name + p.name[len(path.name):]))
+    """Dosavadní soubor → <název>.bak (předchozí záloha se přepíše)."""
+    if path.exists():
+        os.replace(path, path.with_name(path.name + ".bak"))
 
 
 def apply_staged():
@@ -724,7 +658,7 @@ def apply_staged():
     for e in entries:
         src = STAGING / str(e.get("file"))
         try:
-            rel = DB_NAME if e.get("target") == DB_NAME else _check_relpath(e.get("target"))
+            rel = _check_relpath(e.get("target"))
             if not src.is_file():
                 continue
             target = DATA_DIR / rel

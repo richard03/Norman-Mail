@@ -31,7 +31,7 @@ import plugins
 import sync
 import taskbar
 import updater
-from store import DATA_DIR, KEYRING_OK, AccountStore, ValidationError, normalize, portable_dir
+from store import DATA_DIR, KEYRING_OK, AccountStore, ValidationError, login_target, normalize, portable_dir
 from version import VERSION
 
 HOST = "127.0.0.1"
@@ -72,6 +72,41 @@ def migrate_language():
 refresh_my_addresses()
 migrate_language()
 i18n.set_language(database.settings()["language"])
+database.usersync.attach_store(store)
+database.usersync.on_changed = lambda: plugins.emit("user_data_changed")
+
+
+# --------------------------------------------------------------------------
+# Synchronizace uživatelských dat mezi počítači (pro pluginy, viz usersync.py)
+# --------------------------------------------------------------------------
+
+class _SyncedAccounts:
+    """Co import uživatelských dat potřebuje od aplikace kvůli účtům."""
+    store = store
+
+    @staticmethod
+    def account_saved(acc_id):
+        drop_connections(acc_id)
+
+    @staticmethod
+    def account_deleted(acc_id):
+        drop_connections(acc_id)
+        database.delete_account(acc_id)
+
+
+def export_user_data(dest, key, since=None) -> str:
+    return database.usersync.export(dest, key, store.list_public(), since=since, app_version=VERSION)
+
+
+def import_user_data(src, key) -> dict:
+    summary = database.usersync.import_(src, key, _SyncedAccounts)
+    if summary["applied"]:
+        refresh_my_addresses()
+        if "language" in summary["settings"]:
+            i18n.set_language(database.settings()["language"])
+        database.bump()
+        syncer.trigger()
+    return summary
 
 
 def start_background():
@@ -228,12 +263,9 @@ def app_shortcut():
     return jsonify(ok=True)
 
 
-LOGIN_FIELDS = ("username", "imap_host", "imap_port", "imap_security", "smtp_host", "smtp_port", "smtp_security")
-
-
 def _login_target(acc):
     """Kam a pod jakým jménem se posílá heslo. Při změně je potřeba heslo zadat znovu."""
-    return tuple(str(acc.get(k) or "").strip().lower() for k in LOGIN_FIELDS)
+    return login_target(acc)
 
 
 def _save_account(acc_id):

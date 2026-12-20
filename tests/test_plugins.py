@@ -1,4 +1,4 @@
-"""plugins.py: nalezení, povolení a otisk, setup / události / filtry, nastavení, výměna souborů a databáze."""
+"""plugins.py: nalezení, povolení a otisk, setup / události / filtry, nastavení, výměna souborů, uživatelská data."""
 
 import json
 import os
@@ -365,64 +365,62 @@ class RuntimeTest(PluginTestCase):
 
 class StagingTest(PluginTestCase):
     def test_stage_file_replaces_on_next_start_with_backup(self):
-        (self.root / "accounts.json").write_text("[]")
-        plugins.stage_file("accounts.json", b'[{"id": "x"}]', "basic")
+        (self.root / "notes.txt").write_text("stary")
+        plugins.stage_file("notes.txt", b"novy", "basic")
         src = self.root / "incoming.yaml"
         src.write_text("meta: {}")
         plugins.stage_file("languages/de.yaml", src, "basic")
-        self.assertEqual((self.root / "accounts.json").read_text(), "[]")  # zatím beze změny
-        self.assertEqual(plugins.apply_staged(), ["accounts.json", "languages/de.yaml"])
-        self.assertEqual((self.root / "accounts.json").read_text(), '[{"id": "x"}]')
-        self.assertEqual((self.root / "accounts.json.bak").read_text(), "[]")
+        self.assertEqual((self.root / "notes.txt").read_text(), "stary")  # zatím beze změny
+        self.assertEqual(plugins.apply_staged(), ["notes.txt", "languages/de.yaml"])
+        self.assertEqual((self.root / "notes.txt").read_text(), "novy")
+        self.assertEqual((self.root / "notes.txt.bak").read_text(), "stary")
         self.assertTrue((self.root / "languages" / "de.yaml").exists())
         self.assertEqual(plugins.staged_changes(), [])
 
     def test_protected_paths(self):
-        for rel in ("mailer.db", "mailer.key", "plugins/x/plugin.py", "plugins.json", "../outside.txt",
-                    "/etc/passwd", "C:/x.txt", "plugin-data/other/secrets.json", "a/../../b"):
+        for rel in ("mailer.db", "mailer.db-wal", "userdata.db", "userdata.db-shm", "mailer.key", "accounts.json",
+                    "plugins/x/plugin.py", "plugins.json", "../outside.txt", "/etc/passwd", "C:/x.txt",
+                    "plugin-data/other/secrets.json", "a/../../b"):
             with self.subTest(rel=rel), self.assertRaises(plugins.PluginError):
                 plugins.stage_file(rel, b"x", "basic")
 
+    def test_protected_target_in_tampered_list_is_not_applied(self):
+        """Seznam připravených výměn je soubor v datové složce: chráněný cíl se nepoužije ani odtud."""
+        (self.root / "accounts.json").write_text("[]")
+        plugins.STAGING.mkdir(parents=True)
+        (plugins.STAGING / "file.x").write_text('[{"id": "cizi"}]')
+        plugins.STAGED_LIST.write_text(json.dumps([{"target": "accounts.json", "file": "file.x", "plugin": "basic"}]))
+        self.assertEqual(plugins.apply_staged(), [])
+        self.assertEqual((self.root / "accounts.json").read_text(), "[]")
 
-class DatabaseTest(PluginTestCase):
-    def make_db(self, path, key, todo):
-        d = db.Database(path, key=key)
-        d._conn.execute("INSERT INTO todos VALUES(?, 1)", (todo,))
-        return d
 
-    def test_export_before_ready_and_import_roundtrip(self):
-        d = self.make_db(db.DB_FILE, LOCAL_KEY, "puvodni")
-        d._conn.close()
-        exported = self.root / "out" / "sync.db"
-        self.assertTrue(plugins.export_database(exported, SYNC_KEY))
+class UserDataApiTest(PluginTestCase):
+    """ctx.export_user_data / import_user_data / derive_key (podrobně tests/test_usersync.py)."""
+
+    def test_requires_ready_and_valid_key(self):
+        self.make_plugin()
+        plugins.set_enabled("basic", True)
+        plugins.startup()
+        ctx = plugins._plugins["basic"].ctx
         with self.assertRaises(plugins.PluginError):
-            plugins.stage_database(exported, LOCAL_KEY, "basic")  # špatný klíč
-        # „druhý počítač“: jiná databáze, import dat z prvního
-        other = self.make_db(self.root / "other.db", SYNC_KEY, "jina")
-        other._conn.close()
-        plugins.stage_database(self.root / "other.db", SYNC_KEY, "basic")
-        self.assertEqual(plugins.apply_staged(), ["mailer.db"])
-        reopened = db.Database(db.DB_FILE, key=LOCAL_KEY)  # přešifrováno klíčem tohoto počítače
-        self.assertEqual([r[0] for r in reopened._conn.execute("SELECT key FROM todos")], ["jina"])
-        backup = db.Database(self.root / "mailer.db.bak", key=LOCAL_KEY)
-        self.assertEqual([r[0] for r in backup._conn.execute("SELECT key FROM todos")], ["puvodni"])
-
-    def test_export_live_database_and_plain_copy(self):
-        live = self.make_db(self.root / "live.db", LOCAL_KEY, "zive")
-        plugins._app = types_app(database=live)
-        plain = self.root / "plain.db"
-        self.assertTrue(plugins.export_database(plain, None))
-        self.assertTrue(plain.read_bytes().startswith(db.PLAIN_HEADER))
-        plugins.stage_database(plain, None, "basic")
+            ctx.export_user_data(self.root / "x.nmsync", SYNC_KEY)  # před ready
+        key = ctx.derive_key("heslo pro synchronizaci", b"salt-1234")
+        self.assertEqual(len(key), 32)
+        self.assertEqual(key, ctx.derive_key("heslo pro synchronizaci", b"salt-1234"))
         with self.assertRaises(plugins.PluginError):
-            plugins.export_database(plain, b"short")
-        junk = self.root / "junk.db"
-        junk.write_bytes(b"not a database at all" * 100)
-        with self.assertRaises(plugins.PluginError):
-            plugins.stage_database(junk, None, "basic")
+            ctx.derive_key("", b"salt-1234")
 
-    def test_export_without_database(self):
-        self.assertFalse(plugins.export_database(self.root / "x.db", SYNC_KEY))
+        import app as app_module
+        plugins._app = app_module
+        out = self.root / "out" / "x.nmsync"
+        cursor = ctx.export_user_data(out, SYNC_KEY)
+        self.assertTrue(out.is_file())
+        self.assertIsInstance(cursor, str)
+        self.assertEqual(ctx.import_user_data(out, SYNC_KEY)["applied"], 0)  # vlastní data: nic nového
+        with self.assertRaises(plugins.PluginError):
+            ctx.import_user_data(out, LOCAL_KEY)  # špatný klíč
+        with self.assertRaises(plugins.PluginError):
+            ctx.export_user_data(out, b"short")
 
 
 class ApiTest(PluginTestCase):

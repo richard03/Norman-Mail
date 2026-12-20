@@ -1,5 +1,12 @@
-"""Lokální databáze metadat zpráv (SQLite šifrované SQLCipherem): cache hlaviček a těl, stav synchronizace,
-odložené zprávy. Klíč viz dbkey."""
+"""Lokální databáze (SQLite šifrované SQLCipherem, klíč viz dbkey) ve dvou souborech:
+
+- mailer.db – cache: hlavičky a těla zpráv, stav synchronizace se servery, kontakty a údaje, které si aplikace
+  odvodí sama (zařazení podle pravidel a filtrem). Patří k počítači; smazaná se znovu stáhne ze serverů.
+- userdata.db – uživatelská data: nastavení, pravidla, složky aplikace, ToDo, tagy, ruční zařazení, odložení
+  a naučený bayesovský filtr. Synchronizují se mezi počítači (usersync.py).
+
+Uživatelská databáze je připojená k té hlavní (ATTACH … AS ud), takže dotazy používají tabulky obou bez
+rozlišení (názvy tabulek jsou jedinečné)."""
 
 import json
 import logging
@@ -15,6 +22,7 @@ from i18n import t as tr
 from store import DATA_DIR
 
 DB_FILE = DATA_DIR / "mailer.db"
+USER_DB_NAME = "userdata.db"
 SCHEMA_VERSION = 1
 MAX_CACHED_BODY = 25 * 1024 * 1024  # větší zprávy se do cache neukládají
 
@@ -39,18 +47,6 @@ CREATE INDEX IF NOT EXISTS ix_messages_mid ON messages(message_id);
 CREATE TABLE IF NOT EXISTS bodies(
     account_id TEXT, folder TEXT, uid INTEGER, raw BLOB,
     PRIMARY KEY(account_id, folder, uid));
-CREATE TABLE IF NOT EXISTS snoozes(
-    account_id TEXT, folder TEXT, uid INTEGER, message_id TEXT, until REAL,
-    PRIMARY KEY(account_id, folder, uid));
-CREATE TABLE IF NOT EXISTS spam_rules(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, value TEXT NOT NULL,
-    created REAL, hits INTEGER DEFAULT 0, UNIQUE(kind, value));
-CREATE TABLE IF NOT EXISTS user_folders(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, imap_name TEXT NOT NULL,
-    after_read INTEGER DEFAULT 0, mark_read INTEGER DEFAULT 0, created REAL);
-CREATE TABLE IF NOT EXISTS user_folder_rules(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, folder_id INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
-    created REAL, hits INTEGER DEFAULT 0, after_read INTEGER DEFAULT 0, UNIQUE(kind, value));
 CREATE TABLE IF NOT EXISTS my_addresses(
     account_id TEXT, email TEXT, PRIMARY KEY(account_id, email));
 CREATE TABLE IF NOT EXISTS notify_rules(
@@ -59,22 +55,12 @@ CREATE TABLE IF NOT EXISTS notify_rules(
 CREATE TABLE IF NOT EXISTS unimportant_rules(
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, value TEXT NOT NULL,
     created REAL, UNIQUE(kind, value));
-CREATE TABLE IF NOT EXISTS todos(
-    key TEXT PRIMARY KEY, created REAL);
-CREATE TABLE IF NOT EXISTS resolved(  -- tag „Vyřešený úkol“ (Vyřešeno v ToDo), jen místní
-    key TEXT PRIMARY KEY, created REAL);
-CREATE TABLE IF NOT EXISTS message_marks(
-    key TEXT PRIMARY KEY, category TEXT NOT NULL, created REAL);
 CREATE TABLE IF NOT EXISTS bf_auto(
     key TEXT PRIMARY KEY, target TEXT NOT NULL, score REAL, created REAL);  -- zařazeno bayesovským filtrem
 CREATE TABLE IF NOT EXISTS rule_placements(  -- kam zprávu zařadilo pravidlo kategorie (zůstane i po změně pravidla)
     key TEXT PRIMARY KEY, category TEXT NOT NULL, rule_id INTEGER,
     sender TEXT NOT NULL DEFAULT '', recipient TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
     created REAL);
-CREATE TABLE IF NOT EXISTS category_rules(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL,
-    sender TEXT NOT NULL DEFAULT '', recipient TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
-    created REAL, UNIQUE(category, sender, recipient, subject));
 CREATE TABLE IF NOT EXISTS contacts(
     email TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
     sent INTEGER NOT NULL DEFAULT 0,       -- kolikrát jsem této adrese psal
@@ -83,6 +69,48 @@ CREATE TABLE IF NOT EXISTS contacts(
     rank_sent REAL NOT NULL DEFAULT 0,     -- pořadí v našeptávání: součet vah zpráv, které jsem adrese psal,
     rank_received REAL NOT NULL DEFAULT 0);  -- a které jsem od ní dostal (viz _contact_weight, contacts)
 """
+
+# Uživatelská data (userdata.db, schéma ud): poslední podoba tabulek, které dřív byly v mailer.db (sloupce, které
+# tam přidávaly migrace, jsou tady rovnou). Bayesovský filtr: naučené zprávy a z nich počty slov (bf_tokens).
+USER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ud.settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS ud.user_meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS ud.snoozes(
+    account_id TEXT, folder TEXT, uid INTEGER, message_id TEXT, until REAL,
+    PRIMARY KEY(account_id, folder, uid));
+CREATE TABLE IF NOT EXISTS ud.spam_rules(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, value TEXT NOT NULL,
+    created REAL, hits INTEGER DEFAULT 0,
+    sender TEXT NOT NULL DEFAULT '', recipient TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
+    subject_exact INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, value));
+CREATE TABLE IF NOT EXISTS ud.user_folders(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, imap_name TEXT NOT NULL,
+    after_read INTEGER DEFAULT 0, mark_read INTEGER DEFAULT 0, created REAL, account_id TEXT,
+    auto_sort INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ud.user_folder_rules(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, folder_id INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+    created REAL, hits INTEGER DEFAULT 0, after_read INTEGER DEFAULT 0,
+    sender TEXT NOT NULL DEFAULT '', recipient TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
+    subject_exact INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, value));
+CREATE TABLE IF NOT EXISTS ud.todos(
+    key TEXT PRIMARY KEY, created REAL);
+CREATE TABLE IF NOT EXISTS ud.resolved(  -- tag „Vyřešený úkol“ (Vyřešeno v ToDo)
+    key TEXT PRIMARY KEY, created REAL);
+CREATE TABLE IF NOT EXISTS ud.message_marks(
+    key TEXT PRIMARY KEY, category TEXT NOT NULL, created REAL);
+CREATE TABLE IF NOT EXISTS ud.category_rules(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL,
+    sender TEXT NOT NULL DEFAULT '', recipient TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
+    created REAL, subject_exact INTEGER NOT NULL DEFAULT 0, UNIQUE(category, sender, recipient, subject));
+CREATE TABLE IF NOT EXISTS ud.bf_tokens(token TEXT, cls TEXT, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(token, cls));
+CREATE TABLE IF NOT EXISTS ud.bf_trained(key TEXT PRIMARY KEY, cls TEXT NOT NULL, tokens TEXT, created REAL);
+CREATE INDEX IF NOT EXISTS ud.ix_bf_trained_cls ON bf_trained(cls);
+"""
+# tabulky, které se při prvním spuštění nové verze přesunou z mailer.db do userdata.db (id zůstanou stejná –
+# odkazují na ně zařazení v cache: rule_placements.rule_id, bf_auto.target „folder:<id>“)
+USER_TABLES = ("snoozes", "spam_rules", "user_folders", "user_folder_rules", "todos", "resolved", "message_marks",
+               "category_rules", "bf_tokens", "bf_trained")
+LOCAL_SETTINGS = ("auto_update",)  # patří k počítači (instalaci): nesynchronizují se
 
 # Kategorie doručené pošty, které určuje uživatel: pravidla nebo označení jedné zprávy.
 # Pravidlo má až tři podmínky (odesílatel, příjemce v Komu / Kopii, část předmětu); zpráva musí splnit všechny
@@ -427,11 +455,41 @@ def _open(path, key):
             time.sleep(OPEN_RETRY_STEP)
 
 
+def user_db_path(path):
+    """Soubor uživatelských dat k hlavní databázi: userdata.db vedle mailer.db (jinak <název>.user.db)."""
+    return path.with_name(USER_DB_NAME) if path.name == DB_FILE.name else path.with_name(path.stem + ".user.db")
+
+
+def _attach_user(conn, path, key):
+    """Připojí userdata.db (vytvoří ji) jako schéma ud a založí tabulky. Dočasnou nepřístupnost zkouší znovu
+    jako _open; nečitelný soubor (jiný klíč, poškozený) vyvolá DatabaseError."""
+    deadline = time.monotonic() + OPEN_RETRY_FOR
+    while True:
+        try:
+            conn.execute(f"ATTACH DATABASE ? AS ud KEY {_key_sql(key)}", (str(path),))
+            try:
+                conn.execute("SELECT count(*) FROM ud.sqlite_master").fetchone()
+                conn.execute("PRAGMA ud.journal_mode=WAL")
+                conn.execute("PRAGMA ud.synchronous=NORMAL")
+                conn.executescript(USER_SCHEMA)
+            except BaseException:
+                conn.execute("DETACH DATABASE ud")
+                raise
+            return
+        except (sqlite3.DatabaseError, OSError) as e:
+            transient = isinstance(e, OSError) or any(s in str(e).lower() for s in _TRANSIENT)
+            if not transient or time.monotonic() >= deadline:
+                raise
+            log.warning("Uživatelská data jsou dočasně nepřístupná (%s), zkouším znovu", e)
+            time.sleep(OPEN_RETRY_STEP)
+
+
 class Database:
-    def __init__(self, path=DB_FILE, key=None):
+    def __init__(self, path=DB_FILE, key=None, user_path=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         key = key or dbkey.get_key()
+        self.path, self.user_path = path, user_path or user_db_path(path)
         self.unreadable_backup = None  # kam se odložila databáze, kterou nešlo přečíst (hlášení pro UI)
         try:
             self._conn = _open(path, key)
@@ -443,6 +501,15 @@ class Database:
             log.warning("Databázi nejde přečíst (%s), odložena jako %s, zakládám novou", e,
                         self.unreadable_backup.name)
             self._conn = _open(path, key)
+        try:
+            _attach_user(self._conn, self.user_path, key)
+        except sqlite3.DatabaseError as e:
+            if not _unreadable(e):
+                raise
+            aside = _set_aside(self.user_path)
+            self.unreadable_backup = self.unreadable_backup or aside
+            log.warning("Uživatelská data nejde přečíst (%s), odložena jako %s, zakládám nová", e, aside.name)
+            _attach_user(self._conn, self.user_path, key)
         # migrace: uživatelské složky míří na konkrétní účet (starší složky bez účtu je třeba dokonfigurovat)
         if "subject_exact" not in {r[1] for r in self._conn.execute("PRAGMA table_info(category_rules)")}:
             # migrace: pravidlo kategorie může chtít celý předmět (dřív jen část)
@@ -508,7 +575,39 @@ class Database:
             self._conn.execute("DELETE FROM contacts")
             self._conn.execute("DELETE FROM meta WHERE key='contacts_built'")
             self._conn.execute("INSERT INTO meta VALUES('contacts_v4', '1')")
+        self._split_user_data()
         self.version = 0  # zvyšuje se při každé změně viditelné v UI
+        import usersync  # sledování změn uživatelských dat pro synchronizaci mezi počítači
+        self.usersync = usersync.UserSync(self)
+
+    def _split_user_data(self):
+        """Verze bez userdata.db měla všechno v mailer.db: uživatelská data se jednou přesunou (se stejnými id).
+        Nejdřív se zkopírují a označí (jedna transakce v userdata.db), teprve pak se v mailer.db smažou – po
+        přerušení se dokončí příště. Dotazy bez schématu by jinak našly starou kopii v mailer.db dřív."""
+        c = self._conn
+        main_tables = {r[0] for r in c.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+        present = [t for t in USER_TABLES if t in main_tables]
+        if not c.execute("SELECT 1 FROM ud.user_meta WHERE key='split'").fetchone():
+            def move(c):
+                for t in present:
+                    src = [r[1] for r in c.execute(f"PRAGMA main.table_info({t})")]
+                    dst = {r[1] for r in c.execute(f"PRAGMA ud.table_info({t})")}
+                    cols = ", ".join(col for col in src if col in dst)
+                    c.execute(f"INSERT OR IGNORE INTO ud.{t}({cols}) SELECT {cols} FROM main.{t}")
+                c.execute("INSERT OR REPLACE INTO ud.settings(key, value) SELECT substr(key, 9), value "
+                          "FROM main.meta WHERE key LIKE 'setting:%'")
+                c.execute("INSERT INTO ud.user_meta VALUES('split', ?)", (str(time.time()),))
+            self._tx(move)
+            if present:
+                log.info("Uživatelská data přesunuta do %s (%s)", self.user_path.name, ", ".join(present))
+        elif present:
+            log.warning("Starší kopie uživatelských dat v %s se nepoužije (%s)", self.path.name, ", ".join(present))
+
+        def drop(c):
+            for t in present:
+                c.execute(f"DROP TABLE main.{t}")
+            c.execute("DELETE FROM main.meta WHERE key LIKE 'setting:%'")
+        self._tx(drop)
 
     def bump(self):
         with self._lock:
@@ -1036,16 +1135,24 @@ class Database:
     # ------------------------------------------------------------------ nastavení
 
     def settings(self) -> dict:
-        stored = {r[0][len("setting:"):]: json.loads(r[1])
-                  for r in self._q("SELECT key, value FROM meta WHERE key LIKE 'setting:%'")}
-        return {k: stored.get(k, v) for k, v in DEFAULT_SETTINGS.items()}
+        stored = {}
+        for k, v in self._q("SELECT key, value FROM settings"):
+            try:
+                stored[k] = json.loads(v)
+            except ValueError:
+                pass
+        return {k: stored[k] if isinstance(stored.get(k), type(v)) else v for k, v in DEFAULT_SETTINGS.items()}
+
+    @staticmethod
+    def valid_setting(k, v) -> bool:
+        return (k in DEFAULT_SETTINGS and isinstance(v, type(DEFAULT_SETTINGS[k]))
+                and (k not in SETTING_CHOICES or v in SETTING_CHOICES[k]))
 
     def update_settings(self, changes: dict) -> dict:
+        current = self.settings()
         for k, v in changes.items():
-            if k in SETTING_CHOICES and v not in SETTING_CHOICES[k]:
-                continue
-            if k in DEFAULT_SETTINGS and isinstance(v, type(DEFAULT_SETTINGS[k])):
-                self._q("INSERT OR REPLACE INTO meta VALUES(?, ?)", ("setting:" + k, json.dumps(v)))
+            if self.valid_setting(k, v) and current[k] != v:  # beze změny nic nezapisovat (synchronizace)
+                self._q("INSERT OR REPLACE INTO settings VALUES(?, ?)", (k, json.dumps(v)))
         return self.settings()
 
     # ------------------------------------------------------------------ hromadné operace s Notifikacemi / Nedůležitými
