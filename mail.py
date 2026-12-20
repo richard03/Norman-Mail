@@ -27,6 +27,13 @@ class MailError(Exception):
     """Chyba s hláškou vhodnou pro uživatele."""
 
 
+class AuthenticationError(MailError):
+    """Poštovní server potřebuje nové přihlášení."""
+
+
+AUTH_ERRORS = (AuthenticationError, google_oauth.ReauthenticationRequired, smtplib.SMTPAuthenticationError)
+
+
 class MessageGone(MailError):
     """Zpráva na serveru už není (smazaná/přesunutá) – lokální cache je zastaralá."""
 
@@ -145,38 +152,57 @@ def parse_date(value: str):
 
 class _HtmlToText(HTMLParser):
     BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table"}
+    HTML_ATTRS = {"class", "dir", "id", "lang"}
+    BODY_ATTRS = HTML_ATTRS | {"background", "bgcolor", "link", "style", "text", "vlink", "alink"}
 
-    def __init__(self):
+    def __init__(self, extract_text):
         super().__init__(convert_charrefs=True)
         self.parts, self._skip = [], 0
+        self.root_attrs = {}
+        self.extract_text = extract_text
 
     def handle_starttag(self, tag, attrs):
+        if tag in ("html", "body") and tag not in self.root_attrs:
+            attributes = self.root_attrs[tag] = {}
+            allowed = self.HTML_ATTRS if tag == "html" else self.BODY_ATTRS
+            for name, value in attrs:
+                if name in allowed and value is not None:
+                    attributes.setdefault(name, value)
+        if not self.extract_text:
+            return
         if tag in ("script", "style", "head", "title"):
             self._skip += 1
         elif tag in self.BLOCK:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
+        if not self.extract_text:
+            return
         if tag in ("script", "style", "head", "title"):
             self._skip = max(0, self._skip - 1)
         elif tag in self.BLOCK:
             self.parts.append("\n")
 
     def handle_data(self, data):
-        if not self._skip:
+        if self.extract_text and not self._skip:
             self.parts.append(re.sub(r"[ \t\r\n]+", " ", data))
 
 
-def html_to_text(html: str) -> str:
-    p = _HtmlToText()
+def _html_parts(html: str, extract_text=True):
+    """Zachová formátování kořenových značek, které parser fragmentu šablony zahazuje."""
+    p = _HtmlToText(extract_text)
     try:
         p.feed(html)
         p.close()
     except Exception:
-        return re.sub(r"<[^>]+>", "", html)
+        return p.root_attrs, re.sub(r"<[^>]+>", "", html) if extract_text else ""
     text = "".join(p.parts)
     text = re.sub(r"[ \t]+\n", "\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    return p.root_attrs, re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def html_to_text(html: str) -> str:
+    return _html_parts(html)[1]
 
 
 def is_offline_error(e: Exception) -> bool:
@@ -232,6 +258,8 @@ def friendly_error(e: Exception) -> str:
 # --------------------------------------------------------------------------
 
 def imap_connect(acc: dict) -> imaplib.IMAP4:
+    if not acc.get("password"):
+        raise AuthenticationError(tr("err.oauthMissing" if acc.get("auth") == "oauth2" else "err.passwordMissing"))
     ctx = ssl.create_default_context()
     if acc["imap_security"] == "ssl":
         M = imaplib.IMAP4_SSL(acc["imap_host"], int(acc["imap_port"]), ssl_context=ctx, timeout=TIMEOUT)
@@ -251,10 +279,17 @@ def imap_connect(acc: dict) -> imaplib.IMAP4:
             try:
                 M.authenticate("XOAUTH2", respond)
             except imaplib.IMAP4.error as e:
-                raise MailError(tr("err.googleImap", error=e))
+                if isinstance(e, imaplib.IMAP4.abort):
+                    raise
+                raise AuthenticationError(tr("err.googleImap", error=e)) from e
         else:
             M._encoding = "utf-8"  # hesla s diakritikou
-            M.login(acc["username"], acc["password"])
+            try:
+                M.login(acc["username"], acc["password"])
+            except imaplib.IMAP4.abort:
+                raise
+            except imaplib.IMAP4.error as e:
+                raise AuthenticationError(friendly_error(e)) from e
         typ, data = M.capability()
         M.caps = set(data[0].decode().upper().split()) if typ == "OK" and data and data[0] else set()
     except Exception:
@@ -267,6 +302,8 @@ def imap_connect(acc: dict) -> imaplib.IMAP4:
 
 
 def smtp_connect(acc: dict) -> smtplib.SMTP:
+    if not acc.get("password"):
+        raise AuthenticationError(tr("err.oauthMissing" if acc.get("auth") == "oauth2" else "err.passwordMissing"))
     ctx = ssl.create_default_context()
     if acc["smtp_security"] == "ssl":
         s = smtplib.SMTP_SSL(acc["smtp_host"], int(acc["smtp_port"]), timeout=TIMEOUT, context=ctx)
@@ -617,11 +654,13 @@ def parse_message(raw: bytes, uid, folder, flags, size=None) -> dict:
             attachments.append({"index": idx, "filename": name, "content_type": ctype, "size": len(payload),
                                 "risky": is_risky_filename(name)})
 
+    html_attrs = {}
     if html:
-        # hrubé předčištění; skutečná sanitizace HTML je v rozhraní (buildFrameDoc v app.js – parser prohlížeče)
+        # Základní předčištění; konečnou sanitizaci provádí inertní šablona v rozhraní.
         html = re.sub(r"<meta[^>]+http-equiv\s*=\s*[\"']?refresh[^>]*>", "", html, flags=re.I)
-    if text is None and html:
-        text = html_to_text(html)
+        html_attrs, fallback = _html_parts(html, extract_text=text is None)
+        if text is None:
+            text = fallback
 
     return {
         "uid": uid,
@@ -635,6 +674,7 @@ def parse_message(raw: bytes, uid, folder, flags, size=None) -> dict:
         "message_id": get_header(msg, "Message-ID").strip(),
         "references": " ".join(get_header(msg, "References").split()),
         "html": html,
+        "html_attrs": html_attrs,
         "text": text or "",
         "attachments": [] if truncated else attachments,
         "truncated": too_large_text(size) if truncated else None,
@@ -1009,27 +1049,39 @@ def mark_unseen_by_id(M, folder, uid, message_id):
     return uid
 
 
+def _supports_uid_expunge(M):
+    return bool(M.caps & {"UIDPLUS", "IMAP4REV2"})
+
+
+def _supports_move(M):
+    return bool(M.caps & {"MOVE", "IMAP4REV2"})
+
+
+def _require_scoped_delete(M, *, moving=False):
+    if not (_supports_uid_expunge(M) or (moving and _supports_move(M))):
+        raise MailError(tr("err.scopedDeleteUnsupported"))
+
+
 def _expunge_uids(M, uidset):
-    M.uid("STORE", uidset, "+FLAGS", "(\\Deleted)")
-    if "UIDPLUS" in M.caps:
-        M.uid("EXPUNGE", uidset)
-    else:
-        M.expunge()
+    _require_scoped_delete(M)
+    if M.uid("STORE", uidset, "+FLAGS", "(\\Deleted)")[0] != "OK":
+        raise MailError(tr("err.scopedDeleteFailed"))
+    if M.uid("EXPUNGE", uidset)[0] != "OK":
+        raise MailError(tr("err.scopedDeleteFailed"))
 
 
 def _move_uids(M, uids, dest):
     """Přesune zprávy (ve vybrané složce otevřené pro zápis) do složky dest."""
     uids = [str(u) for u in uids]
+    _require_scoped_delete(M, moving=True)
+    command = "MOVE" if _supports_move(M) else "COPY"
     for i in range(0, len(uids), 500):
         uidset = ",".join(uids[i:i + 500])
-        if "MOVE" in M.caps:
-            typ, _ = M.uid("MOVE", uidset, q(dest))
-            if typ == "OK":
-                continue
-        typ, _ = M.uid("COPY", uidset, q(dest))
+        typ, _ = M.uid(command, uidset, q(dest))
         if typ != "OK":
             raise MailError(tr("err.moveFailed", folder=decode_utf7(dest)))
-        _expunge_uids(M, uidset)
+        if command == "COPY":
+            _expunge_uids(M, uidset)
 
 
 def _ensure_folder(M, folders, roles, fallback):
@@ -1067,9 +1119,11 @@ def trash_uids(M, folder, uids):
     if not uids:
         return
     trash = find_role(M, "trash")
+    moving = bool(trash and trash != folder)
+    _require_scoped_delete(M, moving=moving)
     _select(M, folder, readonly=False)
     ids = [str(u) for u in uids]
-    if trash and trash != folder:
+    if moving:
         for i in range(0, len(ids), 500):
             M.uid("STORE", ",".join(ids[i:i + 500]), "+FLAGS", "(\\Seen)")
         _move_uids(M, uids, trash)
@@ -1104,13 +1158,16 @@ def move_to_named_folder(M, folder, uids, imap_name, mark_read=False) -> int:
     """Přesune zprávy do uživatelské složky (vytvoří ji, pokud chybí); volitelně je označí jako přečtené."""
     if not uids or folder == imap_name:
         return 0
+    copy_only = find_role(M, "all") == folder
+    if not copy_only:
+        _require_scoped_delete(M, moving=True)
     ensure_named_folder(M, imap_name)
     _select(M, folder, readonly=False)
     ids = [str(u) for u in uids]
     if mark_read:
         for i in range(0, len(ids), 500):
             M.uid("STORE", ",".join(ids[i:i + 500]), "+FLAGS", "(\\Seen)")
-    if find_role(M, "all") == folder:
+    if copy_only:
         # Gmail „Všechny zprávy“: zpráva v nich zůstává vždy, přesun = jen přidat štítek (COPY).
         # Vyjmutí ze „Všech zpráv“ Gmail chápe jako smazání (zpráva by skončila v koši).
         for i in range(0, len(ids), 500):

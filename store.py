@@ -4,16 +4,18 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 try:
     import keyring
-    from keyring.backends import fail as _fail
+    from keyring.backends import fail as _fail, null as _null
 
-    KEYRING_OK = not isinstance(keyring.get_keyring(), _fail.Keyring)
+    KEYRING_OK = not isinstance(keyring.get_keyring(), (_fail.Keyring, _null.Keyring))
 except Exception:  # keyring není nainstalovaný nebo nemá backend
     keyring = None
     KEYRING_OK = False
@@ -144,38 +146,95 @@ def normalize(data: dict) -> dict:
 
 class AccountStore:
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._accounts = json.loads(FILE.read_text("utf-8")) if FILE.exists() else []
+        self._session_passwords = {}
         # on_change(removed_refs, present_refs): změna účtů uživatelem (synchronizace mezi počítači, usersync)
         self.on_change = None
+        if any("password" in account for account in self._accounts):
+            self._migrate_passwords()
 
     def _changed(self, before, after):
         if self.on_change is not None:
             self.on_change([r for r in before if r not in after], after)
 
-    def _save(self):
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._accounts, indent=2, ensure_ascii=False), "utf-8")
-        os.replace(tmp, FILE)
+    def _save(self, accounts):
+        FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=FILE.parent, prefix=".accounts-", suffix=".tmp",
+                                             encoding="utf-8", delete=False) as handle:
+                tmp = Path(handle.name)
+                json.dump(accounts, handle, indent=2, ensure_ascii=False)
+            os.replace(tmp, FILE)
+        except BaseException:
+            if tmp is not None:
+                with suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+            raise
+        self._accounts = accounts
 
     # --- hesla ---
+    @staticmethod
+    def _credential(acc):
+        if not acc.get("password_in_keyring"):
+            return None
+        # Starší verze používaly společnou službu, nové položky mají vlastní název i ve Windows.
+        revision = acc.get("credential_id")
+        return (f"{SERVICE}/account/{revision}" if revision else SERVICE, acc["id"])
+
     def _get_password(self, acc):
-        if acc.get("password_in_keyring") and keyring:
+        credential = self._credential(acc)
+        if credential and keyring:
             try:
-                return keyring.get_password(SERVICE, acc["id"]) or ""
+                return keyring.get_password(*credential) or ""
             except Exception:
                 return ""
-        return acc.get("password", "")
+        return self._session_passwords.get(acc["id"], "")
 
-    def _set_password(self, acc, password):
-        if KEYRING_OK:
-            keyring.set_password(SERVICE, acc["id"], password)
-            acc["password_in_keyring"] = True
-            acc.pop("password", None)
-        else:
-            acc["password"] = password
-            acc["password_in_keyring"] = False
+    @staticmethod
+    def _delete_credential(credential):
+        if credential and keyring:
+            try:
+                keyring.delete_password(*credential)
+            except Exception:
+                pass  # položka už není připojená k žádnému účtu
+
+    def _write_credential(self, record, password):
+        # Nová položka zachová staré heslo, dokud není nová konfigurace uložená.
+        record.update(password_in_keyring=True, credential_id=uuid.uuid4().hex)
+        credential = self._credential(record)
+        try:
+            keyring.set_password(*credential, password)
+        except Exception as e:
+            self._delete_credential(credential)
+            record.pop("credential_id")
+            record["password_in_keyring"] = False
+            from i18n import t as tr
+            raise ValidationError(tr("err.keyringWrite")) from e
+        return credential
+
+    def _migrate_passwords(self):
+        accounts = []
+        credentials = []
+        for account in self._accounts:
+            record = account.copy()
+            password = record.pop("password", "")
+            if password and not record.get("password_in_keyring"):
+                if KEYRING_OK:
+                    try:
+                        credentials.append(self._write_credential(record, password))
+                    except ValidationError:
+                        self._session_passwords[record["id"]] = password
+                else:
+                    self._session_passwords[record["id"]] = password
+            accounts.append(record)
+        try:
+            self._save(accounts)
+        except OSError:
+            for credential in credentials:
+                self._delete_credential(credential)
+            raise
 
     # --- veřejné API ---
     def list_public(self):
@@ -188,8 +247,8 @@ class AccountStore:
             if acc is None:
                 return None
             full = dict(acc)
-        full["password"] = self._get_password(full)
-        return full
+            full["password"] = self._get_password(full)
+            return full
 
     def find_by_ref(self, ref):
         """Id účtu se stejnou schránkou (account_ref), nebo None."""
@@ -205,45 +264,64 @@ class AccountStore:
         accounts = (self.get(a["id"]) for a in self.list_public())
         return [a for a in accounts if a is not None]  # účet mohl být mezitím smazán
 
-    def save(self, acc_id, acc: dict, password: str):
+    def save(self, acc_id, acc: dict, password: str, *, verified=None):
         """Vytvoří (acc_id=None) nebo aktualizuje účet. Vrací id."""
         with self._lock:
-            if acc_id is None:
-                record = {"id": uuid.uuid4().hex[:12]}
-                self._accounts.append(record)
+            old = next((a for a in self._accounts if a["id"] == acc_id), None)
+            if acc_id is not None and old is None:
+                from i18n import t as tr
+                raise ValidationError(tr("err.accountMissing"))
+            if verified is not None:
+                if (old is None or login_target(old) != login_target(verified)
+                        or old.get("auth") != verified.get("auth") or old.get("email") != verified.get("email")
+                        or self._get_password(old) != verified["password"]):
+                    from i18n import t as tr
+                    raise ValidationError(tr("err.accountChanged"))
+                acc = old  # změna hesla ponechá případné souběžné úpravy názvu účtu
+            new_id = acc_id or uuid.uuid4().hex[:12]
+            record = {"id": new_id, **{k: acc[k] for k in FIELDS}, "password_in_keyring": False}
+            new_credential = self._write_credential(record, password) if KEYRING_OK and password else None
+            accounts = [record if a is old else a for a in self._accounts] if old else [*self._accounts, record]
+            try:
+                self._save(accounts)
+            except OSError as e:
+                self._delete_credential(new_credential)
+                from i18n import t as tr
+                raise ValidationError(tr("err.accountWrite")) from e
+            if new_credential or not password:
+                self._session_passwords.pop(new_id, None)
             else:
-                record = next(a for a in self._accounts if a["id"] == acc_id)
-            before = [account_ref(record)] if acc_id is not None else []
-            record.update({k: acc[k] for k in FIELDS})
-            self._set_password(record, password)
-            self._save()
-            new_id = record["id"]
-        self._changed(before, [account_ref(acc)])
+                self._session_passwords[new_id] = password
+            if old:
+                self._delete_credential(self._credential(old))
+            before = [account_ref(old)] if old else []
+        if verified is None:
+            self._changed(before, [account_ref(acc)])
         return new_id
 
     def apply_synced(self, acc_id, acc: dict):
         """Účet z jiného počítače (synchronizace): vytvoří ho bez hesla (acc_id=None), nebo upraví nastavení.
         Když se změnilo, kam nebo pod jakým jménem se heslo posílá, uložené heslo (token) se zahodí – uživatel
         ho zadá znovu. Nehlásí on_change (změna nepochází od uživatele tohoto počítače). Vrací id."""
-        drop = None
         with self._lock:
             if acc_id is None:
-                record = {"id": uuid.uuid4().hex[:12], "password": "", "password_in_keyring": False}
-                self._accounts.append(record)
+                record = {"id": uuid.uuid4().hex[:12], "password_in_keyring": False}
+                accounts = [*self._accounts, record]
+                drop = False
             else:
-                record = next(a for a in self._accounts if a["id"] == acc_id)
-                if login_target(record) != login_target(acc) or record.get("auth") != acc.get("auth"):
-                    drop = record["id"] if record.get("password_in_keyring") else None
-                    record.update(password="", password_in_keyring=False)
+                old = next(a for a in self._accounts if a["id"] == acc_id)
+                record = old.copy()
+                accounts = [record if a is old else a for a in self._accounts]
+                drop = login_target(old) != login_target(acc) or old.get("auth") != acc.get("auth")
+                if drop:
+                    record.pop("credential_id", None)
+                    record["password_in_keyring"] = False
             record.update({k: acc[k] for k in FIELDS})
-            self._save()
-            new_id = record["id"]
-        if drop and keyring:
-            try:
-                keyring.delete_password(SERVICE, drop)
-            except Exception:
-                pass
-        return new_id
+            self._save(accounts)
+            if drop:
+                self._session_passwords.pop(acc_id, None)
+                self._delete_credential(self._credential(old))
+            return record["id"]
 
     def delete(self, acc_id, synced=False):
         """Smaže účet i jeho heslo. synced=True: smazání přišlo z jiného počítače (nehlásí on_change)."""
@@ -251,12 +329,8 @@ class AccountStore:
             acc = next((a for a in self._accounts if a["id"] == acc_id), None)
             if acc is None:
                 return
-            self._accounts.remove(acc)
-            self._save()
+            self._save([a for a in self._accounts if a is not acc])
+            self._session_passwords.pop(acc_id, None)
+            self._delete_credential(self._credential(acc))
         if not synced:
             self._changed([account_ref(acc)], [])
-        if acc.get("password_in_keyring") and keyring:
-            try:
-                keyring.delete_password(SERVICE, acc_id)
-            except Exception:
-                pass

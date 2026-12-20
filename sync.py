@@ -69,6 +69,7 @@ class SyncManager:
         self.store, self.db, self.pool = store, db, pool
         self.bayes = bayes.BayesFilter(db)
         self.errors = {}               # acc_id -> poslední chyba synchronizace
+        self._auth_errors = set()
         self.offline = set()           # acc_id účtů, kde jen vypadlo spojení (připojí se samy)
         self._wake = threading.Event()
         self._locks = {}
@@ -157,8 +158,7 @@ class SyncManager:
         try:
             folders = self.refresh_folders(acc)
             self.sync_folder(acc, "INBOX")
-            self.errors.pop(acc["id"], None)
-            self.offline.discard(acc["id"])
+            self.clear_error(acc["id"])
             return folders
         except Exception as e:
             self._error(acc, e)
@@ -211,7 +211,20 @@ class SyncManager:
         else:
             self.offline.discard(acc["id"])
             self.errors[acc["id"]] = mail.friendly_error(e)
+        if isinstance(e, mail.AUTH_ERRORS):
+            self._auth_errors.add(acc["id"])
+        else:
+            self._auth_errors.discard(acc["id"])
         log.warning("Synchronizace účtu %s: %s", acc["name"], mail.friendly_error(e))
+
+    def clear_error(self, acc_id):
+        self._auth_errors.discard(acc_id)
+        self.errors.pop(acc_id, None)
+        self.offline.discard(acc_id)
+
+    def authentication_errors(self):
+        accounts = self._auth_errors.copy()
+        return {acc_id: error for acc_id, error in self.errors.copy().items() if acc_id in accounts}
 
     def refresh_folders(self, acc):
         with self.pool.get(acc) as M:
@@ -683,7 +696,11 @@ class SyncManager:
         """Při prvním zobrazení složky stáhne alespoň nejnovější dávku (synchronně)."""
         state = self.db.folder(acc["id"], folder)
         if not state or not state.get("last_sync"):
-            self.sync_folder(acc, folder, max_batches=1)
+            try:
+                self.sync_folder(acc, folder, max_batches=1)
+            except mail.AUTH_ERRORS as e:
+                self._error(acc, e)
+                raise
             self.trigger()
 
     def context_ready(self, acc_id) -> bool:

@@ -191,6 +191,10 @@ a { color: var(--accent); }  /* výchozí (navštívená) modrá prohlížeče j
   width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
 }
 .list-error { background: var(--error-bg); color: var(--danger); padding: 6px 14px; font-size: 13px; }
+button.list-error { display: block; width: 100%; text-align: left; border: 0; cursor: pointer; }
+button.list-error:hover .reauth-action, button.list-error:focus-visible .reauth-action { text-decoration: underline; }
+button.list-error:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.reauth-action { font-weight: 600; }
 
 /* ---------- reader ---------- */
 /* pravá část: společné záhlaví zprávy + tři sloupce (obsah, akce, kontext) */
@@ -675,7 +679,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 .plugin-error { overflow-wrap: anywhere; }
 .plugin-confirm { margin: 8px 0 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .plugin-confirm .note { flex-basis: 100%; margin: 0; }
-.plugin-confirm[hidden], .plugin-restart[hidden] { display: none; }
+.plugin-confirm[hidden] { display: none; }
 .settings-list button[data-section="plugin"] { flex: none; }
 .settings-list button[data-section="plugin"] .label { white-space: normal; overflow-wrap: anywhere; }
 [data-panel="plugin"] { overflow-wrap: anywhere; }
@@ -690,5 +694,6 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 #pluginEnabled[aria-checked="true"]::before { background: var(--accent); }
 #pluginEnabled[aria-checked="true"]::after { transform: translateX(16px); }
 #pluginEnabled:disabled { opacity: .55; cursor: default; }
-#pluginPage iframe { display: block; width: 100%; border: 0; margin-top: 12px; }
-.plugin-restart { margin-top: 16px; }
+#pluginSettingsForm { margin-top: 16px; }
+#pluginSettingsFields { display: grid; gap: 8px; margin-bottom: 8px; }
+#pluginSettingsFields label { display: grid; gap: 4px; }

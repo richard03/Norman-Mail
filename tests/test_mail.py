@@ -220,7 +220,8 @@ class ParseMessageTest(unittest.TestCase):
                b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"M\"\r\n\r\n"
                b"--M\r\nContent-Type: multipart/related; boundary=\"R\"\r\n\r\n"
                b"--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
-               b"<meta http-equiv=\"refresh\" content=\"0\"><p>Ahoj <img src=\"cid:logo\"></p>\r\n"
+               b"<html lang=\"cs\" style=\"color: red\"><head><meta http-equiv=\"refresh\" content=\"0\"></head>"
+               b"<body style=\"color: blue\" data-extra=\"test\"><p>Ahoj <img src=\"cid:logo\"></p></body></html>\r\n"
                b"--R\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\n"
                b"iVBORw0K\r\n--R--\r\n"
                b"--M\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"f.pdf\"\r\n"
@@ -229,6 +230,7 @@ class ParseMessageTest(unittest.TestCase):
         self.assertEqual(m["subject"], "Příloha")
         self.assertIn("data:image/png;base64,", m["html"])
         self.assertNotIn("refresh", m["html"])
+        self.assertEqual(m["html_attrs"], {"html": {"lang": "cs"}, "body": {"style": "color: blue"}})
         self.assertEqual(m["text"], "Ahoj")
         self.assertEqual([a["filename"] for a in m["attachments"]], ["f.pdf"])
         self.assertTrue(m["seen"])
@@ -437,15 +439,28 @@ class MessageOpsTest(unittest.TestCase):
         self.assertEqual(self.M.uids("INBOX"), [])
 
     def test_move_without_move_capability(self):
-        self.M.caps = {"IMAP4REV1"}
+        self.M.caps = {"IMAP4REV1", "UIDPLUS"}
+        self.M.folders["INBOX"]["msgs"][self.u2]["flags"].add("\\Deleted")
         mail.move_to_named_folder(self.M, "INBOX", [self.u1], "Archiv", mark_read=True)
-        self.assertIn("expunge", self.M.calls)
+        self.assertNotIn("expunge", self.M.calls)
         self.assertEqual(self.M.uids("INBOX"), [self.u2])
         self.assertIn("\\Seen", self.M.flags("Archiv", 1))
         self.assertEqual(mail.move_to_named_folder(self.M, "INBOX", [], "Archiv"), 0)
         self.M.fail["uid COPY"] = "NO"
         with self.assertRaises(mail.MailError):
             mail.move_to_named_folder(self.M, "INBOX", [self.u2], "Archiv")
+
+    def test_server_without_scoped_delete_leaves_messages_untouched(self):
+        self.M.caps = {"IMAP4REV1"}
+        for operation in (
+            lambda: mail.move_to_named_folder(self.M, "INBOX", [self.u1], "Archiv", mark_read=True),
+            lambda: mail.expunge_all(self.M, "INBOX"),
+        ):
+            with self.assertRaisesRegex(mail.MailError, mail.tr("err.scopedDeleteUnsupported")):
+                operation()
+            self.assertEqual(self.M.uids("INBOX"), [self.u1, self.u2])
+            self.assertNotIn("\\Deleted", self.M.flags("INBOX", self.u1))
+            self.assertNotIn("expunge", self.M.calls)
 
     def test_move_from_gmail_all_mail_only_copies(self):
         M = FakeIMAP(GMAIL)

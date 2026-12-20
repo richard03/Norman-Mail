@@ -1,4 +1,4 @@
-"""Synchronizace uživatelských dat mezi počítači (pro pluginy: ctx.export_user_data / ctx.import_user_data).
+"""Synchronizace uživatelských dat mezi počítači.
 
 Co se synchronizuje (sekce): účty (bez hesel), nastavení (kromě nastavení počítače), pravidla Notifikací,
 Nedůležitých a Spamu, složky aplikace a jejich pravidla, ToDo, tag Vyřešený úkol, ruční zařazení zpráv,
@@ -275,7 +275,7 @@ class UserSync:
         if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
             raise SyncError("key must be 32 bytes")
         if since is not None and (not isinstance(since, str) or not STAMP_RE.match(since)):
-            raise SyncError("since must be a cursor returned by export_user_data")
+            raise SyncError("since must be a cursor returned by export")
         ref_of = {a["id"]: store_module.account_ref(a) for a in accounts}
         by_ref = {store_module.account_ref(a): a for a in accounts}
         out = []

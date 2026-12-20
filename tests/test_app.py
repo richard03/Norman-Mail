@@ -59,7 +59,9 @@ class FakeStore:
     def find_by_email(self, address):
         return next((dict(a) for a in self.accounts.values() if a["email"].lower() == address.lower()), None)
 
-    def save(self, acc_id, acc, password):
+    def save(self, acc_id, acc, password, *, verified=None):
+        if verified is not None:
+            assert self.get(acc_id) == verified
         acc_id = acc_id or f"n{len(self.accounts)}"
         self.accounts[acc_id] = {**acc, "id": acc_id, "password": password}
         return acc_id
@@ -248,7 +250,7 @@ class OAuthTest(AppBase):
 
     def callback(self, entry, query="?state=st&code=c", tok=None):
         tok = tok or {"email": "eva@gmail.com", "refresh_token": "r", "access_token": "t", "expires_in": 60}
-        with mock.patch.object(google_oauth, "get_pending", return_value=entry), \
+        with mock.patch.object(google_oauth, "claim", return_value=entry), \
                 mock.patch.object(google_oauth, "exchange", return_value=tok), \
                 mock.patch.object(google_oauth, "finish") as fin, \
                 mock.patch.object(mail, "test_account"):
@@ -269,6 +271,18 @@ class OAuthTest(AppBase):
         # přihlášení k jinému účtu Googlu, než se opravuje
         html, fin = self.callback({**entry, "target_id": "a"})
         self.assertIn("eva@gmail.com", fin.call_args.kwargs["error"])
+
+    def test_google_reauthentication_preserves_the_existing_account(self):
+        self.store.accounts["a"].update(google_oauth.GMAIL_SERVERS, auth="oauth2", name="Práce")
+        with mock.patch.object(google_oauth, "start", return_value=("https://g", "st")) as start:
+            self.post("/api/oauth/start", {"account_id": "a", "reauth": True})
+        self.assertEqual(start.call_args.args[1]["email"], self.A["email"])
+        before = self.store.get("a")
+        entry = {"target_id": "a", "reauth": True, "name": "", "display_name": ""}
+        tok = {"email": self.A["email"], "refresh_token": "new", "access_token": "t", "expires_in": 60}
+        _, finish = self.callback(entry, tok=tok)
+        self.assertEqual(finish.call_args.kwargs["account_id"], "a")
+        self.assertEqual(self.store.get("a"), {**before, "password": "new"})
 
 
 class MessagesTest(AppBase):
@@ -320,6 +334,30 @@ class MessagesTest(AppBase):
         self.assertEqual(len(errors), 2)
         self.assertIn("Chyba přihlášení", errors[1])
         self.assertEqual(app_module._join_names(["A", "B", "C"]), f"A, B {AND} C")
+
+    def test_authentication_alert_targets_one_account_and_clears_after_password_check(self):
+        self.syncer._error(self.B, mail.AuthenticationError("Přihlaste se znovu"))
+        expected = {"b": "Přihlaste se znovu"}
+        self.assertEqual(self.get("/api/unified")["auth_errors"], expected)
+        self.assertEqual(self.get("/api/unified")["errors"], [])
+        self.assertEqual(self.get("/api/sync/status")["auth_errors"], expected)
+        path = "/api/accounts/b/password"
+        with mock.patch.object(mail, "test_account", side_effect=mail.AuthenticationError("Chybné heslo")):
+            self.put(path, {"password": "neplatné"}, status=400)
+        self.assertEqual(self.store.get("b")["password"], self.B["password"])
+        self.assertEqual(self.get("/api/sync/status")["auth_errors"], expected)
+        with mock.patch.object(mail, "test_account") as test_account:
+            self.put(path, {"password": "nové", "imap_host": "unrelated.example.test"})
+        test_account.assert_called_once_with({**self.B, "password": "nové"})
+        self.assertEqual(self.store.get("b"), {**self.B, "password": "nové"})
+        self.assertEqual(self.store.get("a"), self.A)
+        self.assertEqual(self.get("/api/sync/status")["auth_errors"], {})
+
+    def test_authentication_alert_when_folder_has_never_synchronized(self):
+        self.d._q("DELETE FROM folders WHERE account_id='b'")
+        with mock.patch.object(self.syncer, "sync_folder", side_effect=mail.AuthenticationError("Chybí heslo")):
+            result = self.get("/api/accounts/b/messages?folder=INBOX")
+        self.assertEqual(result["auth_errors"], {"b": "Chybí heslo"})
 
     def test_message_detail_from_server_then_cache(self):
         self.d._q("UPDATE messages SET seen=0 WHERE uid=?", (self.u2,))
@@ -384,7 +422,7 @@ class MessagesTest(AppBase):
     def test_todo_and_snooze(self):
         self.post(f"/api/accounts/a/messages/{self.u1}/todo", {"folder": "INBOX"})
         self.assertEqual(self.d.message("a", "INBOX", self.u1)["view"], "todo")
-        self.post(f"/api/accounts/a/messages/1/todo", {"folder": "Sent"}, status=400)
+        self.post("/api/accounts/a/messages/1/todo", {"folder": "Sent"}, status=400)
         until = time.time() + 3600
         self.post(f"/api/accounts/a/messages/{self.u1}/snooze", {"folder": "INBOX", "until": until})
         self.assertEqual(self.d.message("a", "INBOX", self.u1)["snoozed_until"], until)

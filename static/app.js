@@ -66,7 +66,7 @@ const PRESETS = {
 };
 
 const state = {
-  accounts: [], folders: {}, folderErrors: {},
+  accounts: [], folders: {}, folderErrors: {}, authErrors: {},
   view: { type: 'unified', filter: 'important' },  // výchozí pohled po startu: Důležité
   viewUnread: null,
   settings: null,         // nastavení aplikace (z /api/settings)
@@ -260,12 +260,14 @@ function renderSidebar() {
   if (state.accounts.length) h += `<div class="nav-section">${esc(t('nav.accounts'))}</div>`;
   for (const a of state.accounts) {
     // Účet není seznam zpráv (ty jsou v pohledech a složkách nahoře) – kliknutí otevře jeho nastavení.
-    const error = state.folderErrors[a.id];
+    const authError = state.authErrors[a.id];
+    const error = authError || state.folderErrors[a.id];
     h += `<div class="nav-item account-item" data-acc="${a.id}"
             title="${esc(error ? error : t('nav.accountSettings', { email: a.email }))}">
         <span class="dot" style="background:${accColor(a.id)}"></span>
         <span class="label">${esc(a.name || a.email)}</span>
-        ${error ? `<button class="icon-btn small warn" data-retry="${a.id}" title="${esc(t('nav.accountError', { error }))}">!</button>` : ''}
+        ${error ? `<button class="icon-btn small warn" data-retry="${esc(a.id)}"
+          title="${esc(authError ? t('account.reauthWarning', { account: a.name, error }) : t('nav.accountError', { error }))}">!</button>` : ''}
       </div>`;
   }
   $('#accounts').innerHTML = h;
@@ -284,6 +286,7 @@ $('#accounts').addEventListener('click', e => {
     return setView({ type: 'ufolder', id: +el.dataset.ufolder, title: f?.name || t('common.folder') });
   }
   if (el.dataset.retry) {
+    if (state.authErrors[el.dataset.retry]) return openReauth(el.dataset.retry);
     api('/api/sync', { method: 'POST' }).catch(() => {});
     return loadFolders(el.dataset.retry);
   }
@@ -522,6 +525,7 @@ async function loadList({ append = false, quiet = false, keepLoaded = false, rev
     state.loadMoreFailed = false;
     if (!append || keepLoaded) state.listVersion = res.version ?? null;
     state.listErrors = res.errors || [];
+    if (res.auth_errors) updateAuthErrors(res.auth_errors);
   } catch (e) {
     if (token !== listToken) return;
     if (append) { state.page--; state.loadMoreFailed = true; }  // tlačítko „Zkusit znovu“, ne smyčka
@@ -533,6 +537,31 @@ async function loadList({ append = false, quiet = false, keepLoaded = false, rev
   setTimeout(maybeLoadMore, 0);  // seznam je pořád kratší než okno → načíst další hned
   if (!append && token === listToken) searchRemote();  // filtr / hledání: dohledat na serveru
 }
+
+function renderListErrors() {
+  const rows = state.listErrors.map(error => `<div class="list-error">${esc(error)}</div>`);
+  for (const account of state.accounts) {
+    const error = state.authErrors[account.id];
+    if (error) {
+      rows.push(`<button type="button" class="list-error" data-reauth="${esc(account.id)}">
+        ${esc(t('account.reauthWarning', { account: account.name || account.email, error }))}
+        <span class="reauth-action">${esc(t('account.reauthTitle'))}</span></button>`);
+    }
+  }
+  $('#listErrors').innerHTML = rows.join('');
+}
+
+function updateAuthErrors(errors) {
+  if (JSON.stringify(errors) === JSON.stringify(state.authErrors)) return;
+  state.authErrors = errors;
+  renderListErrors();
+  renderSidebar();
+}
+
+$('#listErrors').addEventListener('click', e => {
+  const button = e.target.closest('[data-reauth]');
+  if (button) openReauth(button.dataset.reauth);
+});
 
 // --- dohledání na serveru: zprávy, které lokální filtr nenajde (shoda v textu zprávy, nestažené zprávy)
 
@@ -602,7 +631,7 @@ function renderList() {
   $('.unread-toggle').hidden = isSearch;
   $('#advSearchBtn').classList.toggle('on', isSearch && !!v.adv);
   renderTrashFooter();
-  $('#listErrors').innerHTML = state.listErrors.map(e => `<div class="list-error">${esc(e)}</div>`).join('');
+  renderListErrors();
 
   const showTo = v.type === 'sent' || (v.type === 'folder' && ['sent', 'drafts'].includes(folderRole(v.accountId, v.folder)));
   const cur = state.current;
@@ -929,29 +958,30 @@ function frameTheme(html) {
   return /prefers-color-scheme\s*:\s*dark/i.test(html) ? 'native' : 'invert';
 }
 
-/** HTML zprávy pro rámec (iframe srcdoc, bez skriptů). Rozebere se stejným parserem, který ho vykreslí
- *  (DOMParser – dokument je inertní, nic nenačítá), nebezpečné značky a atributy se odstraní a na začátek
- *  hlavičky se vloží vlastní CSP, vypnutí předběžných dotazů DNS, cíl odkazů a barvy podle režimu. */
-function buildFrameDoc(html, allowRemote, theme = 'light') {
+/** Obsah šablony zůstává inertní. Načítání může začít až ve výsledném rámci pod jeho CSP. */
+function buildFrameDoc(html, allowRemote, theme = 'light', root = {}) {
   const remote = allowRemote ? ' https: http:' : '';
   const csp = `default-src 'none'; img-src data:${remote}; style-src 'unsafe-inline'${remote}; font-src data:${remote}`;
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-  doc.querySelectorAll(FRAME_DROP).forEach(el => el.remove());
-  doc.querySelectorAll('form').forEach(form => form.replaceWith(...form.childNodes));  // obsah zůstane
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const content = template.content;
+  content.querySelectorAll(FRAME_DROP).forEach(el => el.remove());
+  content.querySelectorAll('form').forEach(form => form.replaceWith(...form.childNodes));  // obsah zůstane
   // odkazy vždy do prohlížeče: vlastní target (_self, pojmenovaný rámec) by cizí stránku načetl do rámce zprávy
-  doc.querySelectorAll('a, area').forEach(a => a.setAttribute('target', '_blank'));
-  for (const el of doc.querySelectorAll('*')) {
+  content.querySelectorAll('a, area').forEach(a => a.setAttribute('target', '_blank'));
+  for (const el of content.querySelectorAll('*')) {
     for (const { name } of [...el.attributes]) {
       if (name.startsWith('on') || name === 'ping' || name === 'formaction' || name === 'http-equiv') el.removeAttribute(name);
     }
   }
-  const head = new DOMParser().parseFromString(`<!doctype html><html><head><meta charset="utf-8">
-    <meta http-equiv="Content-Security-Policy" content="${csp}">
+  // Server posílá pouze povolené názvy atributů hlavičky dokumentu a těla.
+  const attributes = tag => Object.entries(root[tag] || {})
+    .map(([name, value]) => ` ${name}="${esc(value)}"`).join('');
+  return `<!doctype html><html${attributes('html')}><head><meta http-equiv="Content-Security-Policy" content="${csp}">
+    <meta charset="utf-8">
     <meta http-equiv="x-dns-prefetch-control" content="off">
     <base target="_blank">
-    <style>${FRAME_BASE}${FRAME_THEMES[theme]}</style></head><body></body></html>`, 'text/html').head;
-  doc.head.prepend(...[...head.childNodes].map(n => doc.importNode(n, true)));  // CSP musí být úplně první
-  return '<!doctype html>' + doc.documentElement.outerHTML;
+    <style>${FRAME_BASE}${FRAME_THEMES[theme]}</style></head><body${attributes('body')}>${template.innerHTML}</body></html>`;
 }
 
 // Přílohy, které se po otevření spustí (programy, skripty, zástupci, obrazy disků, dokumenty s makry).
@@ -1000,7 +1030,7 @@ function renderReader() {
   if (data.html) {
     const frame = $('#reader iframe');
     frame.addEventListener('load', () => { watchFrameLinks(frame); watchFrameMenu(frame); });
-    frame.srcdoc = buildFrameDoc(data.html, state.showImages, theme);
+    frame.srcdoc = buildFrameDoc(data.html, state.showImages, theme, data.html_attrs);
   }
   else $('#reader .body-text').textContent = data.text || t('message.empty');
 }
@@ -2736,6 +2766,9 @@ function openAccountSettings(id) {
   settingsAccount = id;
   fillAccountForm(id);
   showSettingsSection('account');
+  const note = $('#sessionCredentialsNote');
+  note.hidden = true;
+  api('/api/info').then(info => { note.hidden = info.keyring; }).catch(() => {});
 }
 
 function leaveAccountSettings() {
@@ -2817,52 +2850,65 @@ $('#gmailTabs').addEventListener('click', e => {
 
 // ------------------------------------------------------------------ Google OAuth
 
-let googlePoll = null;
-function stopGooglePolling() { clearInterval(googlePoll); googlePoll = null; }
-function setGoogleStatus(text, kind = '') {
-  const el = $('#googleStatus');
+let googleAttempt = null;
+function stopGooglePolling() {
+  googleAttempt?.abort();
+  googleAttempt = null;
+}
+
+function setGoogleStatus(text, kind = '', el = $('#googleStatus')) {
   el.textContent = text;
   el.className = 'note' + (kind ? ' ' + kind : '');
 }
 
+async function signInWithGoogle(details, status, signal) {
+  const { url, state: key } = await api('/api/oauth/start', { method: 'POST', body: details });
+  if (signal.aborted) return null;
+  const opened = desktop() ? await desktop().open_external(url) : !!window.open(url, '_blank', 'noopener');
+  if (signal.aborted) return null;
+  status.innerHTML = tHtml('account.googleFinishInBrowser') +
+    (opened ? '' : ` <a href="${esc(url)}" target="_blank" rel="noopener">${esc(t('account.googleOpenLogin'))}</a>`);
+  status.className = 'note';
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (!signal.aborted) {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    if (signal.aborted) return null;
+    if (Date.now() > deadline) throw new Error(t('account.googleExpired'));
+    let result;
+    try { result = await api('/api/oauth/status?state=' + enc(key)); } catch { continue; }
+    if (signal.aborted) return null;
+    if (result.status === 'done') return result;
+    if (result.status === 'error') throw new Error(result.error);
+  }
+  return null;
+}
+
 async function googleLogin() {
+  stopGooglePolling();
+  const attempt = googleAttempt = new AbortController();
+  const f = $('#accountForm');
+  const val = n => f.elements.namedItem(n).value.trim();
+  const details = { account_id: state.editingId, name: val('name'), display_name: val('display_name'), email: val('email') };
   try {
     const cfg = await api('/api/google/config');
+    if (attempt.signal.aborted) return;
     if (!cfg.configured) {
       $('#googleConfig').hidden = false;
       $('#gClientId').focus();
       setGoogleStatus('');
       return;
     }
-    const f = $('#accountForm');
-    const val = n => f.elements.namedItem(n).value.trim();
-    const { url, state: st } = await api('/api/oauth/start', { method: 'POST', body: {
-      account_id: state.editingId, name: val('name'), display_name: val('display_name'), email: val('email'),
-    } });
-    let opened;
-    if (desktop()) opened = await desktop().open_external(url);  // systémový prohlížeč
-    else opened = !!window.open(url, '_blank');
-    $('#googleStatus').innerHTML = tHtml('account.googleFinishInBrowser') +
-      (opened ? '' : ` <a href="${esc(url)}" target="_blank" rel="noopener">${esc(t('account.googleOpenLogin'))}</a>`);
-    $('#googleStatus').className = 'note';
-    stopGooglePolling();
-    const started = Date.now();
-    googlePoll = setInterval(async () => {
-      if (Date.now() - started > 10 * 60 * 1000) { stopGooglePolling(); setGoogleStatus(t('account.googleExpired'), 'bad'); return; }
-      let res;
-      try { res = await api('/api/oauth/status?state=' + enc(st)); } catch { return; }
-      if (res.status === 'pending') return;
-      stopGooglePolling();
-      if (res.status === 'error') { setGoogleStatus(res.error, 'bad'); return; }
-      toast(t('account.googleConnected'));
-      delete state.folders[res.account_id];
-      state.editingId = res.account_id;  // nový účet: Nastavení pak ukáže jeho nastavení
-      await loadAccounts();
-      accountDone();
-      loadList({ quiet: true });
-    }, 1500);
+    const result = await signInWithGoogle(details, $('#googleStatus'), attempt.signal);
+    if (!result || attempt.signal.aborted) return;
+    toast(t('account.googleConnected'));
+    delete state.folders[result.account_id];
+    await loadAccounts();
+    if (attempt.signal.aborted) return;
+    state.editingId = result.account_id;  // nový účet: Nastavení pak ukáže jeho nastavení
+    accountDone();
+    loadList({ quiet: true });
   } catch (err) {
-    setGoogleStatus(err.message, 'bad');
+    if (!attempt.signal.aborted) setGoogleStatus(err.message, 'bad');
   }
 }
 
@@ -2875,6 +2921,92 @@ $('#gSaveConfig').addEventListener('click', async () => {
     $('#gClientSecret').value = '';
     googleLogin();
   } catch (err) { setGoogleStatus(err.message, 'bad'); }
+});
+
+// ------------------------------------------------------------------ opětovné přihlášení z výstrahy účtu
+
+let reauthSession = null;
+const reauthDialog = $('#reauthDialog');
+
+function openReauth(id) {
+  const account = accById(id);
+  if (!account || reauthDialog.open) return;
+  reauthSession?.attempt?.abort();
+  reauthSession = { account };
+  const useGoogle = account.auth === 'oauth2';
+  $('#reauthForm').reset();
+  $('#reauthAccount').textContent = account.name && account.name !== account.email
+    ? `${account.name} · ${account.email}` : account.email;
+  $('#reauthPasswordField').hidden = useGoogle;
+  $('#reauthPassword').required = !useGoogle;
+  $('#reauthGoogleConfig').hidden = true;
+  const submit = $('#reauthSubmit');
+  submit.disabled = false;
+  submit.textContent = t(useGoogle ? 'account.googleSignIn' : 'account.reauthSubmit');
+  setGoogleStatus('', '', $('#reauthStatus'));
+  reauthDialog.showModal();
+  (useGoogle ? submit : $('#reauthPassword')).focus();
+}
+
+reauthDialog.addEventListener('close', () => {
+  if (reauthDialog.open) return;
+  reauthSession?.attempt?.abort();
+  reauthSession = null;
+  $('#reauthForm').reset();
+});
+
+$('#reauthForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const session = reauthSession, submit = $('#reauthSubmit'), status = $('#reauthStatus');
+  if (!session || !reauthDialog.open || submit.disabled) return;
+  const { account } = session;
+  const useGoogle = account.auth === 'oauth2';
+  const attempt = session.attempt = new AbortController();
+  const current = () => reauthSession === session && reauthDialog.open && !attempt.signal.aborted;
+  submit.disabled = true;
+  setGoogleStatus(t('account.reauthChecking'), '', status);
+  try {
+    if (useGoogle) {
+      const config = $('#reauthGoogleConfig');
+      if (!config.hidden) {
+        await api('/api/google/config', { method: 'POST', body: {
+          client_id: $('#reauthClientId').value, client_secret: $('#reauthClientSecret').value,
+        } });
+        if (!current()) return;
+        config.hidden = true;
+        $('#reauthClientSecret').value = '';
+      } else {
+        const { configured } = await api('/api/google/config');
+        if (!current()) return;
+        if (!configured) {
+          config.hidden = false;
+          setGoogleStatus('', '', status);
+          $('#reauthClientId').focus();
+          return;
+        }
+      }
+      const result = await signInWithGoogle({ account_id: account.id, reauth: true }, status, attempt.signal);
+      if (!result || !current()) return;
+    } else {
+      await api('/api/accounts/' + enc(account.id) + '/password', { method: 'PUT', body: {
+        password: $('#reauthPassword').value,
+      } });
+      if (!current()) return;
+    }
+    const otherErrors = { ...state.authErrors };
+    delete otherErrors[account.id];
+    updateAuthErrors(otherErrors);
+    delete state.folderErrors[account.id];
+    renderSidebar();
+    reauthDialog.close();
+    toast(t('account.reauthDone'));
+    loadFolders(account.id);
+    loadList({ quiet: true, keepLoaded: true });
+  } catch (err) {
+    if (current()) setGoogleStatus(err.message, 'bad', status);
+  } finally {
+    if (current()) submit.disabled = false;
+  }
 });
 
 $('#presetSelect').addEventListener('change', e => applyPreset(e.target.value));
@@ -3426,49 +3558,60 @@ $('#appShortcuts').addEventListener('click', async e => {
 
 // ------------------------------------------------------------------ Nastavení → Pluginy (plugins.py, docs/plugins.md)
 
-let pluginsInfo = null, settingsPlugin = null, pluginTimer = null, pluginChannel = null, pluginRequest = 0;
-const PLUGIN_DOT = { loaded: 'ok', error: 'bad', changed: 'bad', invalid: 'bad', incompatible: 'bad',
-                     pending: 'wait', pending_disable: 'wait' };
+let pluginsInfo = null, settingsPlugin = null, pluginTimer = null, pluginRequest = 0;
+let pluginUpdating = false, pluginApproval = null, pluginSettingsKey = null;
+const PLUGIN_DOT = { loaded: 'ok', changed: 'wait', invalid: 'bad', incompatible: 'bad', legacy: 'bad' };
 const pluginById = id => pluginsInfo?.plugins.find(p => p.id === id);
 
 function closePluginPage() {
   pluginRequest++;
   clearTimeout(pluginTimer);
-  pluginChannel?.close();
-  pluginChannel = null;
-  $('#pluginPage').replaceChildren();
+  pluginApproval = null;
+  pluginSettingsKey = null;
+  $('#pluginSettingsFields').replaceChildren();
 }
 
-async function openPluginPage(p) {
-  const path = '/api/plugins/' + enc(p.id) + '/page';
-  const frame = document.createElement('iframe');
-  frame.title = p.name;
-  frame.sandbox = 'allow-scripts';
-  const { port1, port2 } = new MessageChannel();
-  pluginChannel = port1;
-  port1.onmessage = async ({ data, ports }) => {
-    if (pluginChannel !== port1) return;
-    if (!ports.length) {
-      frame.style.height = data.height + 'px';
-      return;
-    }
-    try {
-      const response = await api(path, { method: 'POST', body: { message: data.message } });
-      ports[0].postMessage(response);
-    } catch (err) { ports[0].postMessage({ error: err.message }); }
-    finally { ports[0].close(); }
-  };
+function renderPluginSettings(p) {
+  const form = $('#pluginSettingsForm');
+  form.hidden = !p.settings.length;
+  const key = form.hidden ? null : p.id + ':' + p.approval;
+  if (key === pluginSettingsKey) return;
+  pluginSettingsKey = key;
+  $('#pluginSettingsFields').replaceChildren(...p.settings.map(field => {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.name = field.id;
+    input.maxLength = 256;
+    input.value = field.value;
+    label.append(field.label, input);
+    return label;
+  }));
+}
+
+function renderPluginPermissions(selector, scopes) {
+  $(selector).replaceChildren(...scopes.map(scope => {
+    const item = document.createElement('li');
+    item.textContent = t(`plugins.permission.${scope}`);
+    return item;
+  }));
+}
+
+function renderPluginStatus(status) {
+  $('#pluginStatus').hidden = !status;
+  $('#pluginStatus').textContent = status || '';
+}
+
+async function pollPluginStatus(request, id) {
+  if (request !== pluginRequest) return;
   try {
-    const { html } = await api(path);
-    if (pluginChannel !== port1) return;
-    frame.addEventListener('load', () => frame.contentWindow.postMessage(html, '*', [port2]), { once: true });
-    frame.src = 'plugin.html';
-    $('#pluginPage').append(frame);
-  } catch (err) {
-    if (pluginChannel !== port1) return;
-    closePluginPage();
-    toast(err.message, true);
+    const statuses = await api('/api/plugins/status');
+    if (request !== pluginRequest) return;
+    renderPluginStatus(Object.prototype.hasOwnProperty.call(statuses, id) ? statuses[id] : null);
+  } catch {
+    if (request !== pluginRequest) return;
   }
+  pluginTimer = setTimeout(() => pollPluginStatus(request, id), 3000);
 }
 
 async function renderPlugins() {
@@ -3484,12 +3627,11 @@ async function renderPlugins() {
   $('#pluginsFolder').textContent = info.folder;
   $('#pluginsEmpty').hidden = info.plugins.length > 0;
   $('#pluginsSafeMode').hidden = !info.safe_mode;
-  $('#settingsDialog').querySelectorAll('.plugin-restart').forEach(el => { el.hidden = !info.restart_needed; });
-  const staged = $('#settingsDialog .plugin-staged');
-  staged.hidden = !info.staged.length;
-  staged.textContent = info.staged.length ? t('plugins.staged', { files: info.staged.join(', ') }) : '';
-  if (settingsSection === 'plugin') renderPlugin(pluginById(settingsPlugin));
-  pluginTimer = setTimeout(renderPlugins, 3000);  // stav pluginu (např. průběh synchronizace)
+  if (settingsSection === 'plugin') {
+    const p = pluginById(settingsPlugin);
+    renderPlugin(p);
+    if (p.running) pluginTimer = setTimeout(() => pollPluginStatus(request, p.id), 3000);
+  }
 }
 
 function renderPlugin(p) {
@@ -3506,60 +3648,82 @@ function renderPlugin(p) {
   $('#pluginDescription').textContent = p.description || '—';
   const state = $('#pluginState');
   state.textContent = t(`plugins.state.${p.state}`);
-  state.hidden = ['loaded', 'disabled', 'pending', 'pending_disable'].includes(p.state);
+  state.hidden = ['disabled'].includes(p.state);
   state.className = 'note' + (PLUGIN_DOT[p.state] === 'bad' ? ' bad' : '');
-  $('#pluginNote').hidden = !(p.note === 'crashed' && !p.enabled);
   $('#pluginError').hidden = !p.error;
   $('#pluginError').textContent = p.error ? t('plugins.error', { error: p.error }) : '';
-  const st = $('#pluginStatus');
-  st.hidden = !p.status;
-  st.textContent = p.status?.text || '';
-  st.className = 'note' + (p.status?.level === 'error' ? ' bad' : p.status?.level === 'ok' ? ' ok' : '');
-  const canEnable = !['invalid', 'removed'].includes(p.state);
+  renderPluginStatus(p.status);
+
+  $('#pluginPermissionRequest').hidden = !p.approval;
+  renderPluginPermissions('#pluginPermissions', p.permissions);
+  $('#pluginPermissionsEmpty').hidden = p.permissions.length > 0;
+  $('#pluginPreviousVersion').hidden = p.previous_permissions === null;
+  renderPluginPermissions('#pluginPreviousPermissions', p.previous_permissions || []);
   const toggle = $('#pluginEnabled');
-  toggle.setAttribute('aria-checked', String(p.enabled));
-  toggle.textContent = t(p.enabled ? 'plugins.on' : 'plugins.off');
-  toggle.disabled = !canEnable;
+  toggle.setAttribute('aria-checked', String(p.enabled || p.running));
+  toggle.textContent = t(p.enabled || p.running ? 'plugins.on' : 'plugins.off');
+  toggle.disabled = (!p.approval && !p.running) || pluginUpdating;
   $('#pluginReenable').hidden = p.state !== 'changed';
-  // Obnova stavu nesmí zahodit rozepsané hodnoty na stránce pluginu.
-  if (!p.has_page && pluginChannel) closePluginPage();
-  if (p.has_page && !pluginChannel) openPluginPage(p);
+  $('#pluginReenable').disabled = pluginUpdating;
+  if (pluginApproval && (pluginApproval.id !== p.id || pluginApproval.digest !== p.approval)) {
+    pluginApproval = null;
+    $('#pluginConfirm').hidden = true;
+  }
+  renderPluginSettings(p);
 }
 
-async function setPluginEnabled(enabled) {
-  try {
-    pluginsInfo = await api('/api/plugins/' + enc(settingsPlugin), { method: 'PUT', body: { enabled } });
-  } catch (err) { toast(err.message, true); }
+async function setPluginEnabled(id, enabled, approval) {
+  if (pluginUpdating || !id) return;
+  pluginUpdating = true;
+  pluginApproval = null;
   $('#pluginConfirm').hidden = true;
-  renderPlugins();
+  $('#pluginEnabled').disabled = true;
+  $('#pluginReenable').disabled = true;
+  try {
+    await api('/api/plugins/' + enc(id), { method: 'PUT', body: { enabled, approval } });
+  } catch (err) { toast(err.message, true); }
+  finally {
+    pluginUpdating = false;
+    if (settingsGroup === 'plugins' && $('#settingsDialog').open) renderPlugins();
+  }
 }
 
 function confirmPluginEnable() {
   const p = pluginById(settingsPlugin);
-  if (!p) return;
+  if (!p?.approval || pluginUpdating) return;
+  pluginApproval = { id: p.id, digest: p.approval };
   $('#pluginConfirmText').textContent = t('plugins.confirmEnable', { name: p.name });
   $('#pluginConfirm').hidden = false;
 }
 $('#pluginEnabled').addEventListener('click', () => {
-  if (pluginById(settingsPlugin)?.enabled) return setPluginEnabled(false);
+  const p = pluginById(settingsPlugin);
+  if (p?.enabled || p?.running) return setPluginEnabled(p.id, false);
   confirmPluginEnable();
 });
 $('#pluginReenable').addEventListener('click', confirmPluginEnable);
-$('#pluginConfirmYes').addEventListener('click', () => setPluginEnabled(true));
-$('#pluginConfirmNo').addEventListener('click', () => { $('#pluginConfirm').hidden = true; renderPlugins(); });
+$('#pluginConfirmYes').addEventListener('click', () => {
+  if (pluginApproval) setPluginEnabled(pluginApproval.id, true, pluginApproval.digest);
+});
+$('#pluginConfirmNo').addEventListener('click', () => {
+  pluginApproval = null;
+  $('#pluginConfirm').hidden = true;
+});
+$('#pluginSettingsForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const p = pluginById(settingsPlugin);
+  const submit = $('button[type=submit]', e.currentTarget);
+  if (!p?.settings.length || submit.disabled || pluginSettingsKey !== p.id + ':' + p.approval) return;
+  const values = Object.fromEntries(new FormData(e.currentTarget));
+  submit.disabled = true;
+  try {
+    await api('/api/plugins/' + enc(p.id) + '/settings', { method: 'PUT', body: { approval: p.approval, values } });
+  } catch (err) { toast(err.message, true); }
+  finally { submit.disabled = false; }
+});
 $('#pluginsOpenFolder').addEventListener('click', async () => {
   try { await api('/api/plugins/folder', { method: 'POST' }); } catch (err) { toast(err.message, true); }
 });
-$('#settingsDialog').addEventListener('click', async e => {
-  if (!e.target.closest('[data-plugin-restart]')) return;
-  if (state.composeWins?.length) return toast(t('update.closeCompose'), true);
-  try {
-    await api('/api/plugins/restart', { method: 'POST' });
-    toast(t('plugins.restarting'));
-  } catch (err) { toast(err.message, true); }
-});
-
-/** Druhý sloupec Nastavení: všechny složky (pohledy i uživatelské), nebo účty. Plus zvýraznění. */
+$('#pluginsRefresh').addEventListener('click', renderPlugins);
 function renderSettingsList() {
   const list = $('#settingsList');
   const active = (sec, id) => sec === settingsSection
@@ -3958,6 +4122,7 @@ async function pollSync() {
   if (document.hidden || state.dragItems) return;  // během přetahování nepřekreslovat (zrušilo by tah)
   let st;
   try { st = await api('/api/sync/status'); } catch { return; }
+  updateAuthErrors(st.auth_errors || {});
   let countsChanged = false;
   for (const a of state.accounts) {
     const inbox = (state.folders[a.id] || []).find(f => f.role === 'inbox');

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -83,6 +84,8 @@ class AccountStoreTest(unittest.TestCase):
             s = store.AccountStore()
             acc_id = s.save(None, store.normalize(VALID), "pw")
             self.assertEqual(s.get(acc_id)["password"], "pw")
+            self.assertEqual(store.AccountStore().get(acc_id)["password"], "")
+            self.assertNotIn("password", json.loads(store.FILE.read_text())[0])
         broken = mock.MagicMock()
         broken.get_password.side_effect = RuntimeError
         broken.delete_password.side_effect = RuntimeError
@@ -91,6 +94,47 @@ class AccountStoreTest(unittest.TestCase):
             self.assertEqual(s.get(acc_id)["password"], "")
             s.delete(acc_id)
         self.assertEqual(s.list_public(), [])
+
+    def test_failed_account_update_preserves_previous_address_and_secret(self):
+        kr = FakeKeyring()
+        with mock.patch.object(store, "keyring", kr), mock.patch.object(store, "KEYRING_OK", True):
+            s = store.AccountStore()
+            acc = store.normalize(VALID)
+            acc_id = s.save(None, acc, "old")
+            before = store.FILE.read_bytes()
+            updated = {**acc, "imap_host": "different.example.com"}
+            for target, attr in ((kr, "set_password"), (store.os, "replace")):
+                with mock.patch.object(target, attr, side_effect=OSError("test")):
+                    with self.assertRaises(store.ValidationError):
+                        s.save(acc_id, updated, "new")
+                self.assertEqual(s.get(acc_id)["imap_host"], acc["imap_host"])
+                self.assertEqual(s.get(acc_id)["password"], "old")
+                self.assertEqual(store.FILE.read_bytes(), before)
+                self.assertEqual(list(kr.data.values()), ["old"])
+
+    def test_legacy_plaintext_password_is_removed_from_disk(self):
+        old = {**store.normalize(VALID), "id": "legacy", "password": "old"}
+        for vault in (False, True):
+            with self.subTest(vault=vault), mock.patch.object(store, "KEYRING_OK", vault), \
+                    mock.patch.object(store, "keyring", FakeKeyring()):
+                store.FILE.write_text(json.dumps([old]), "utf-8")
+                accounts = store.AccountStore()
+                self.assertEqual(accounts.get("legacy")["password"], "old")
+                self.assertNotIn("password", json.loads(store.FILE.read_text())[0])
+                self.assertEqual(store.AccountStore().get("legacy")["password"], "old" if vault else "")
+
+    def test_password_update_checks_server_again_before_saving(self):
+        with mock.patch.object(store, "KEYRING_OK", False):
+            accounts = store.AccountStore()
+            original = store.normalize(VALID)
+            acc_id = accounts.save(None, original, "old")
+            verified = accounts.get(acc_id)
+            changed = {**original, "imap_host": "changed.example.test"}
+            accounts.save(acc_id, changed, "changed")
+            with self.assertRaises(store.ValidationError):
+                accounts.save(acc_id, verified, "verified", verified=verified)
+            self.assertEqual(accounts.get(acc_id)["imap_host"], changed["imap_host"])
+            self.assertEqual(accounts.get(acc_id)["password"], "changed")
 
 
 class DataDirTest(unittest.TestCase):
@@ -133,12 +177,15 @@ class DataDirTest(unittest.TestCase):
 
 # --------------------------------------------------------------------------
 
-def id_token(email):
-    payload = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).rstrip(b"=").decode()
+def id_token(claims):
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
     return f"h.{payload}.s"
 
 
 class Resp(io.BytesIO):
+    def geturl(self):
+        return google_oauth.TOKEN_URL
+
     def __enter__(self):
         return self
 
@@ -197,11 +244,17 @@ class OAuthTest(unittest.TestCase):
         self.assertEqual(params["login_hint"], ["eva@gmail.com"])
         self.assertEqual(params["state"], [state])
         self.assertTrue(google_oauth.has_pending())
-        entry = google_oauth.get_pending(state)
+        self.assertEqual(google_oauth.get_pending(state)["status"], "pending")
+        entry = google_oauth.claim(state)
+        self.assertIsNone(google_oauth.claim(state))
+        self.assertEqual(google_oauth.get_pending(state)["status"], "processing")
         self.assertIsNone(google_oauth.get_pending("neni"))
 
+        claims = {"email": "eva@gmail.com", "email_verified": True, "iss": "https://accounts.google.com",
+                  "aud": CFG["client_id"], "exp": int(time.time()) + 600, "iat": int(time.time()),
+                  "sub": "123", "nonce": params["nonce"][0]}
         ok = {"refresh_token": "r", "access_token": "a", "expires_in": 100, "scope": "https://mail.google.com/ email",
-              "id_token": id_token("eva@gmail.com")}
+              "id_token": id_token(claims)}
         with mock.patch("urllib.request.urlopen", return_value=Resp(json.dumps(ok).encode())) as urlopen:
             res = google_oauth.exchange("kod", entry)
         sent = urllib.parse.parse_qs(urlopen.call_args[0][0].data.decode())
@@ -215,6 +268,19 @@ class OAuthTest(unittest.TestCase):
             with mock.patch("urllib.request.urlopen", return_value=Resp(json.dumps(bad).encode())):
                 with self.assertRaises(google_oauth.OAuthError):
                     google_oauth.exchange("kod", entry)
+        for key, value in (("iss", "https://example.test"), ("aud", "other"), ("exp", 0), ("nonce", "other"),
+                           ("email_verified", False)):
+            with self.subTest(key=key), mock.patch.object(
+                    google_oauth, "_post", return_value={**ok, "id_token": id_token({**claims, key: value})}):
+                with self.assertRaises(google_oauth.OAuthError):
+                    google_oauth.exchange("kod", entry)
+
+    def test_expired_state_cannot_be_claimed(self):
+        google_oauth.save_config(**CFG)
+        _, state = google_oauth.start("http://127.0.0.1/cb", {})
+        with mock.patch.object(google_oauth.time, "time", return_value=time.time() + google_oauth.PENDING_TTL + 1):
+            self.assertIsNone(google_oauth.claim(state))
+            self.assertIsNone(google_oauth.get_pending(state))
 
     def test_post_errors(self):
         cases = [(http_error(400, b'{"error": "invalid_grant"}'), "err.oauthRevoked"),

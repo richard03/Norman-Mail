@@ -31,6 +31,10 @@ GMAIL_SERVERS = {
 class OAuthError(Exception):
     """Chyba přihlášení přes Google s hláškou pro uživatele."""
 
+class ReauthenticationRequired(OAuthError):
+    """Účet potřebuje nové přihlášení uživatele."""
+
+
 
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
@@ -79,6 +83,8 @@ def _post(data: dict) -> dict:
                                  headers={"Content-Type": "application/x-www-form-urlencoded"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
+            if r.geturl() != TOKEN_URL:
+                raise OAuthError(tr("err.oauthIdentity"))
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         try:
@@ -87,7 +93,7 @@ def _post(data: dict) -> dict:
             body = {}
         code = body.get("error", f"HTTP {e.code}")
         if code == "invalid_grant":
-            raise OAuthError(tr("err.oauthRevoked"))
+            raise ReauthenticationRequired(tr("err.oauthRevoked"))
         if code == "invalid_client":
             raise OAuthError(tr("err.oauthInvalidClient"))
         raise OAuthError(tr("err.oauthError", error=body.get("error_description") or code))
@@ -108,11 +114,12 @@ def start(redirect_uri: str, meta: dict):
     cfg = _require_config()
     state = secrets.token_urlsafe(24)
     verifier = secrets.token_urlsafe(64)
+    nonce = secrets.token_urlsafe(24)
     with _lock:
         now = time.time()
         for k in [k for k, v in _pending.items() if now - v["created"] > PENDING_TTL]:
             del _pending[k]
-        _pending[state] = {**meta, "verifier": verifier, "redirect_uri": redirect_uri,
+        _pending[state] = {**meta, "verifier": verifier, "nonce": nonce, "config": cfg, "redirect_uri": redirect_uri,
                            "created": now, "status": "pending", "error": None, "account_id": None}
     params = {
         "client_id": cfg["client_id"],
@@ -122,6 +129,7 @@ def start(redirect_uri: str, meta: dict):
         "access_type": "offline",
         "prompt": "consent",  # zajistí, že Google vrátí refresh token
         "state": state,
+        "nonce": nonce,
         "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
         "code_challenge_method": "S256",
     }
@@ -133,25 +141,42 @@ def start(redirect_uri: str, meta: dict):
 def get_pending(state):
     with _lock:
         entry = _pending.get(state or "")
-        return dict(entry) if entry else None
+        if not entry or time.time() - entry["created"] > PENDING_TTL:
+            return None
+        return _status(entry)
+
+
+def claim(state):
+    """Vyhradí jednu platnou odpověď pro zpracování a odebere její přihlašovací údaje ze sledování stavu."""
+    with _lock:
+        entry = _pending.get(state or "")
+        if not entry or entry["status"] != "pending" or time.time() - entry["created"] > PENDING_TTL:
+            return None
+        _pending[state] = {**_status(entry), "status": "processing", "created": entry["created"]}
+        return entry
+
+
+def _status(entry):
+    return {key: entry[key] for key in ("status", "error", "account_id")}
 
 
 def has_pending() -> bool:
     """Čeká nějaké přihlášení na návrat z prohlížeče?"""
     with _lock:
         now = time.time()
-        return any(v["status"] == "pending" and now - v["created"] <= PENDING_TTL for v in _pending.values())
+        return any(v["status"] in ("pending", "processing") and now - v["created"] <= PENDING_TTL
+                   for v in _pending.values())
 
 
 def finish(state, account_id=None, error=None):
     with _lock:
-        if state in _pending:
+        if state in _pending and _pending[state]["status"] == "processing":
             _pending[state].update(status="error" if error else "done", error=error, account_id=account_id)
 
 
 def exchange(code: str, entry: dict) -> dict:
     """Vymění autorizační kód za tokeny. Vrací dict s email, refresh_token, access_token, expires_in."""
-    cfg = _require_config()
+    cfg = entry["config"]
     res = _post({
         "grant_type": "authorization_code",
         "code": code,
@@ -162,14 +187,28 @@ def exchange(code: str, entry: dict) -> dict:
     })
     if not res.get("refresh_token"):
         raise OAuthError(tr("err.oauthNoRefresh"))
-    if "https://mail.google.com/" not in res.get("scope", ""):
+    if "https://mail.google.com/" not in res.get("scope", "").split():
         raise OAuthError(tr("err.oauthNoScope"))
-    # id_token přišel přímo od Googlu přes TLS, podpis proto není nutné ověřovat (OIDC Core 3.1.3.7)
+    # OIDC Core 3.1.3.7 umožňuje ověřit původ tokenu pomocí TLS při přímé odpovědi token endpointu.
     try:
-        payload = res["id_token"].split(".")[1]
+        _, payload, _ = res["id_token"].split(".")
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        email = claims["email"]
-    except (KeyError, IndexError, ValueError):
+        if not isinstance(claims, dict):
+            raise ValueError
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise OAuthError(tr("err.oauthIdentity")) from None
+    client_id = cfg["client_id"]
+    now = time.time()
+    if (claims.get("iss") not in ("https://accounts.google.com", "accounts.google.com")
+            or claims.get("aud") not in (client_id, [client_id])
+            or claims.get("azp", client_id) != client_id
+            or type(claims.get("exp")) is not int or claims["exp"] <= now
+            or type(claims.get("iat")) is not int or claims["iat"] > now + 60
+            or claims.get("nonce") != entry["nonce"]
+            or not isinstance(claims.get("sub"), str) or not claims["sub"]):
+        raise OAuthError(tr("err.oauthIdentity"))
+    email = claims.get("email")
+    if not isinstance(email, str) or not email.strip() or claims.get("email_verified") is not True:
         raise OAuthError(tr("err.oauthNoEmail"))
     return {"email": email, "refresh_token": res["refresh_token"],
             "access_token": res["access_token"], "expires_in": int(res.get("expires_in", 3600))}
@@ -192,7 +231,7 @@ def access_token(acc: dict) -> str:
     if cached and cached[2] == acc["password"] and cached[1] > time.time() + 60:
         return cached[0]
     if not acc.get("password"):
-        raise OAuthError(tr("err.oauthMissing"))
+        raise ReauthenticationRequired(tr("err.oauthMissing"))
     cfg = _require_config()
     res = _post({"grant_type": "refresh_token", "refresh_token": acc["password"],
                  "client_id": cfg["client_id"], "client_secret": cfg["client_secret"]})

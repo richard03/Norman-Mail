@@ -1,896 +1,447 @@
-"""Pluginy: rozšíření, která nejsou součástí Norman Mail a uživatel je přidá do složky plugins v datové složce.
-
-Plugin je složka plugins/<id>/ se souborem plugin.json (manifest) a plugin.py (kód). Načte ho jen verze, která
-běží jako desktopová aplikace (main.py), a jen když ho uživatel výslovně povolí v Nastavení → Pluginy. Při
-povolení se uloží otisk (SHA-256) souborů pluginu; plugin, který se od té doby změnil, se nenačte, dokud ho
-uživatel nepovolí znovu (nikdo mu tak nepodstrčí jiný kód).
-
-Průběh (viz main.py):
-  1. startup()  – před otevřením databáze: načtení povolených pluginů, setup(ctx), použití odložených souborů
-                  (ctx.stage_file) – databáze ani účty ještě nejsou načtené;
-  2. ready(app) – jádro je načtené, synchronizace ještě neběží: událost „ready“;
-  3. za běhu    – události (emit), filtry (apply_filter), akce a nastavení z rozhraní;
-  4. shutdown() – po zavření okna: událost „shutdown“ (databáze je ještě otevřená).
-
-Kód pluginu běží ve stejném procesu jako aplikace a má stejná práva (k poště, heslům i souborům). Chyby
-pluginu se zachytí a ukážou v Nastavení, aplikace kvůli nim nespadne. Popis pro autory pluginů:
-docs/plugins.md. Nouzový režim bez pluginů: parametr --safe-mode nebo proměnná NORMANMAIL_SAFE_MODE=1."""
-
+"""Deklarativní pluginy Norman Mailu. Jediným vstupem pluginu je manifest JSON."""
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
-import logging
 import os
-import queue
 import re
-import secrets
-import shutil
 import sys
 import threading
-import time
-import types
-from pathlib import Path
 
-import store
 from store import DATA_DIR
 from version import VERSION
 
-API_VERSION = 1  # verze rozhraní pro pluginy; plugin s vyšší verzí v manifestu se nenačte
-PLUGINS_DIR = DATA_DIR / "plugins"            # nainstalované pluginy (každý ve vlastní podsložce)
-STATE_FILE = DATA_DIR / "plugins.json"        # povolení, otisky a nastavení pluginů (patří k počítači)
-PLUGIN_DATA = DATA_DIR / "plugin-data"        # vlastní data pluginů (ctx.data_dir)
-STAGING = DATA_DIR / "plugin-staging"         # soubory, které se vymění při příštím spuštění
-STAGED_LIST = STAGING / "staged.json"
-STARTING = DATA_DIR / "plugin-starting"       # id pluginu, jehož setup / ready právě běží (pád = vypnout ho)
+API_VERSION = 2
+PLUGINS_DIR = DATA_DIR / "plugins"
+STATE_FILE = DATA_DIR / "plugins.json"
 MANIFEST = "plugin.json"
-ENTRY = "plugin.py"
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-SETUP_TIMEOUT = 60      # s: setup(ctx) a událost ready
-SHUTDOWN_TIMEOUT = 60   # s: událost shutdown (okno je už zavřené)
-SECRET_SERVICE = "NormanMail-plugin-{id}"
-LOG_NAME = "plugin.log"   # ctx.log a chyby pluginu (v data_dir pluginu)
-LOG_MAX = 1024 * 1024     # větší log se při spuštění odsune jako plugin.log.1
+MAX_MANIFEST = 64 * 1024
+MAX_TEXT = 256
+ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+HEADER_RE = re.compile(r"X-[A-Za-z0-9-]{1,60}", re.IGNORECASE | re.ASCII)
 
-EVENTS = ("ready", "shutdown", "settings_changed", "accounts_changed", "api_call", "messages_stored",
-          "sync_cycle", "user_data_changed")
-SYNC_EVENTS = ("ready", "shutdown")  # ostatní události dostává plugin ve vlastním vlákně (nebrzdí aplikaci)
-FILTERS = ("before_send",)
-# soubory a složky v datové složce, které ctx.stage_file vyměnit nesmí: databáze (uživatelská data jen přes
-# ctx.import_user_data, které ověří každý záznam), klíč databáze a účty (u nich hlídá import, aby se uložené
-# heslo neposlalo na jiný server)
-PROTECTED = {"plugins", "plugins.json", "plugin-data", "plugin-staging", "plugin-starting", "webview",
-             "mailer.key", "accounts.json", "accounts.tmp", "ca-certificates.pem"}
-PROTECTED_PREFIXES = ("mailer.db", "userdata.db")
+# Událost -> (oprávnění k odběru, povolená pole a případná další oprávnění k jejich čtení).
+EVENTS = {
+    "ready": (None, {}),
+    "shutdown": (None, {}),
+    "accounts_changed": ("accounts.changes", {"action": None, "account_id": None}),
+    "settings_changed": ("settings.changes", {"key": None}),
+    "api_call": ("app.activity", {"method": None, "path": None, "status": None}),
+    "sync_cycle": ("sync.activity", {"full": None}),
+    "user_data_changed": ("user_data.changes", {}),
+    "messages_stored": ("mail.metadata", {
+        "account_id": None, "folder": None, "subject": None, "sender": None,
+    }),
+    "before_send": (None, {
+        "subject": "mail.outgoing.read", "to": "mail.outgoing.read", "cc": "mail.outgoing.read",
+        "bcc": "mail.outgoing.read", "account_email": "mail.outgoing.read",
+    }),
+}
+ACTIONS = {
+    "status": "ui.status", "notify": "ui.notifications",
+    "set_header": "mail.outgoing.headers", "reject": "mail.outgoing.block",
+}
+PERMISSIONS = frozenset(
+    {scope for scope, _ in EVENTS.values() if scope}
+    | {scope for _, fields in EVENTS.values() for scope in fields.values() if scope}
+    | set(ACTIONS.values()) | {"plugin.settings"}
+)
 
-log = logging.getLogger("mailer.plugins")
+_lock = threading.RLock()
+_active = {}
+_started = False
+_safe_mode = False
+_app = None
 
 
 class PluginError(Exception):
-    """Chyba pluginu nebo chybné volání rozhraní pluginem (text je pro autora pluginu)."""
+    """Neplatný manifest nebo nepovolená operace."""
 
 
 class Rejected(Exception):
-    """Filtr pluginu odmítl akci (např. odeslání zprávy); text se ukáže uživateli."""
+    """Schválené pravidlo zablokovalo odeslání."""
 
 
-# ---------------------------------------------------------------------------------------------- stav
-
-_lock = threading.RLock()
-_plugins = {}          # id -> Plugin (všechny nalezené, i vypnuté)
-_app = None            # modul app po ready()
-_safe_mode = False
-_started = False
-_restart = False       # plugin nebo uživatel chce restart (main.py po zavření okna spustí aplikaci znovu)
-_quit = None           # zavře okno (nastaví main.py)
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise PluginError(f"duplicate key: {key}")
+        result[key] = value
+    return result
 
 
-def safe_mode_requested(argv=None) -> bool:
-    argv = sys.argv[1:] if argv is None else argv
-    return "--safe-mode" in argv or os.environ.get("NORMANMAIL_SAFE_MODE") == "1"
+def _invalid_constant(value):
+    raise PluginError(f"invalid JSON value: {value}")
 
 
-def _write_json(path: Path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
-    os.replace(tmp, path)
+def _require(test, message):
+    if not test:
+        raise PluginError(message)
 
 
-def _read_json(path: Path, default):
-    try:
-        data = json.loads(path.read_text("utf-8"))
-        return data if isinstance(data, type(default)) else default
-    except (OSError, ValueError):
-        return default
+def _text(value, label, *, empty=False):
+    _require(isinstance(value, str) and (empty or bool(value.strip())) and len(value) <= MAX_TEXT
+             and not any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF for c in value),
+             f"invalid {label}")
 
 
-def load_state() -> dict:
-    """{id: {"enabled": bool, "hash": str, "settings": {...}, "note": str}}"""
-    with _lock:
-        return _read_json(STATE_FILE, {}).get("plugins", {}) if STATE_FILE.exists() else {}
-
-
-def _update_state(plugin_id, **changes):
-    with _lock:
-        data = _read_json(STATE_FILE, {})
-        plugins = data.setdefault("plugins", {})
-        entry = plugins.setdefault(plugin_id, {})
-        for k, v in changes.items():
-            if v is None:
-                entry.pop(k, None)
-            else:
-                entry[k] = v
-        _write_json(STATE_FILE, data)
-        return entry
-
-
-def localize(value, lang=None) -> str:
-    """Text z manifestu: řetězec, nebo {"en": …, "cs": …} – zvolený jazyk, angličtina, první dostupný."""
+def _local_text(value, label):
     if isinstance(value, dict):
-        if not value:
-            return ""
-        if lang is None:
-            import i18n
-            lang = i18n.current()
-        lang = lang or "en"
-        return str(value.get(lang) or value.get(lang.split("-")[0]) or value.get("en") or next(iter(value.values())))
-    return "" if value is None else str(value)
+        _require(bool(value), f"invalid {label}")
+        for text in value.values():
+            _text(text, label)
+    else:
+        _text(value, label)
 
 
-def _plugin_files(folder: Path) -> list:
-    """Soubory pluginu pro otisk: všechny kromě __pycache__ (plugin se z něj nikdy nenačítá, viz _SourceLoader)
-    a skrytých souborů a složek (.git, .DS_Store – Python z nich importovat nejde). Symbolické odkazy nejsou
-    povolené: soubory, na které ukazují, by se mohly měnit mimo otisk."""
-    if folder.is_symlink():
-        raise PluginError("the plugin folder must not be a symbolic link")
-    files = []
-    for root, dirs, names in os.walk(folder):
-        for name in dirs + names:
-            if os.path.islink(os.path.join(root, name)):
-                raise PluginError(f"symbolic links are not allowed ({Path(root, name).relative_to(folder).as_posix()})")
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
-        files += [Path(root, n) for n in names if not n.startswith(".")]
-    return sorted(files)
+def _localize(value, lang):
+    if isinstance(value, dict):
+        return value.get(lang) or value.get("en") or next(iter(value.values()), "")
+    return value or ""
 
 
-def fingerprint(folder: Path) -> str:
-    """Otisk všech souborů pluginu (viz _plugin_files), vč. případných .pyc mimo __pycache__."""
-    h = hashlib.sha256()
-    for path in _plugin_files(folder):
-        h.update(path.relative_to(folder).as_posix().encode("utf-8") + b"\0")
-        h.update(hashlib.sha256(path.read_bytes()).digest())
-    return h.hexdigest()
+def _version_tuple(value):
+    parts = tuple(int(part) for part in value.split("."))
+    return parts + (0,) * (4 - len(parts))
 
 
-def _version_tuple(v) -> tuple:
-    try:
-        return tuple(int(x) for x in str(v).split("."))
-    except ValueError:
-        return ()
+def _validate_rule(rule, scopes, options):
+    _require(isinstance(rule, dict) and {"event", "actions"} <= rule.keys() <= {"event", "when", "actions"},
+             "invalid rule")
+    event = rule["event"]
+    _require(isinstance(event, str) and event in EVENTS, "unknown event")
+    event_scope, fields = EVENTS[event]
+    _require(event_scope is None or event_scope in scopes, f"{event} requires {event_scope}")
+    if event == "before_send":
+        _require(bool(scopes & {"mail.outgoing.read", "mail.outgoing.headers", "mail.outgoing.block"}),
+                 "before_send requires an outgoing mail permission")
+    conditions = rule.get("when", [])
+    _require(isinstance(conditions, list) and len(conditions) <= 8, "invalid conditions")
+    for condition in conditions:
+        _require(isinstance(condition, dict) and set(condition) == {"field", "op", "value"}, "invalid condition")
+        field, op, value = (condition[k] for k in ("field", "op", "value"))
+        _require(isinstance(field, str) and field in fields, f"invalid field for {event}")
+        _require(fields[field] is None or fields[field] in scopes, f"{field} requires {fields[field]}")
+        _require(op in ("equals", "contains"), "unknown condition operator")
+        if isinstance(value, dict):
+            _require(set(value) == {"setting"} and isinstance(value["setting"], str)
+                     and value["setting"] in options, "unknown plugin setting")
+        elif op == "contains" or isinstance(value, str):
+            _text(value, "condition value", empty=(op == "equals"))
+        else:
+            _require(type(value) in (bool, int), "invalid condition value")
+    actions = rule["actions"]
+    _require(isinstance(actions, list) and 1 <= len(actions) <= 8, "invalid actions")
+    for action in actions:
+        _require(isinstance(action, dict), "invalid action")
+        name = action.get("op")
+        _require(isinstance(name, str) and name in ACTIONS, "unknown action")
+        _require(ACTIONS[name] in scopes, f"{name} requires {ACTIONS[name]}")
+        if name in ("set_header", "reject"):
+            _require(event == "before_send", f"{name} requires before_send")
+        if name == "set_header":
+            _require(set(action) == {"op", "name", "value"}, "invalid header action")
+            header = action["name"]
+            _require(isinstance(header, str) and HEADER_RE.fullmatch(header), "only X- headers are supported")
+            _text(action["value"], "header value")
+        else:
+            _require(set(action) == {"op", "text"}, "invalid text action")
+            _text(action["text"], "action text")
 
-
-def _check_text(value, what):
-    if not isinstance(value, (str, dict)) or (isinstance(value, dict) and not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in value.items())):
-        raise PluginError(f"{what}: expected a string or {{language: text}}")
-
-
-def read_manifest(folder: Path) -> dict:
-    """Načte a ověří plugin.json. Chyba → PluginError (s textem pro autora pluginu)."""
-    try:
-        m = json.loads((folder / MANIFEST).read_text("utf-8-sig"))
-    except FileNotFoundError:
-        raise PluginError(f"{MANIFEST} is missing")
-    except (OSError, ValueError) as e:
-        raise PluginError(f"{MANIFEST}: {e}")
-    if not isinstance(m, dict):
-        raise PluginError(f"{MANIFEST}: expected a JSON object")
-    if m.get("id") != folder.name or not ID_RE.match(folder.name):
-        raise PluginError(f"'id' must equal the folder name and match {ID_RE.pattern}")
-    for key in ("name", "version"):
-        if not m.get(key):
-            raise PluginError(f"'{key}' is required")
-    _check_text(m["name"], "name")
-    for key in ("description", "author"):
-        if key in m:
-            _check_text(m[key], key)
-    if not isinstance(m.get("api", 1), int):
-        raise PluginError("'api' must be an integer")
-    if not (folder / ENTRY).is_file():
-        raise PluginError(f"{ENTRY} is missing")
-    _plugin_files(folder)  # symbolické odkazy
-    return m
-
-
-# ---------------------------------------------------------------------------------------------- plugin
 
 class Plugin:
-    """Jeden nalezený plugin. state: disabled | changed | invalid | incompatible | loaded | error | safe_mode."""
-
-    def __init__(self, folder: Path):
+    def __init__(self, folder):
         self.id = folder.name
-        self.folder = folder
         self.manifest = {}
+        self.digest = None
         self.state = "disabled"
-        self.error = None            # poslední chyba (text pro Nastavení)
-        self.status = None           # (text, level) z ctx.set_status
-        self.module = None
-        self.ctx = None
-        self.handlers = {}           # událost -> [fn]
-        self.filters = {}            # filtr -> [fn]
-        self.page_html = None
-        self.page_handler = None
-        self.timers = []
-        self.start_entry = {}        # záznam z plugins.json při spuštění (změna od té doby = potřeba restartu)
-        self._queue = None
-        self._worker = None
-
-    # -------------------------------------------------------------- volání kódu pluginu
-
-    def fail(self, where, e):
-        self.error = f"{where}: {type(e).__name__}: {e}"
-        log.error("Plugin %s – %s", self.id, self.error, exc_info=e)
-        if self.ctx is not None:
-            self.ctx.log.error("%s", self.error, exc_info=e)
-
-    def call(self, where, fn, *args):
-        """Zavolá kód pluginu; výjimku zaznamená (do logu a Nastavení) a vrátí None."""
+        self.error = None
+        self.status = None
+        self.scopes = frozenset()
+        self.options = {}
+        self.settings = {}
+        self.rules = {}
         try:
-            return fn(*args)
-        except Rejected:
-            raise
-        except Exception as e:
-            self.fail(where, e)
-            return None
+            self._read(folder)
+        except (OSError, ValueError, RecursionError, PluginError) as e:
+            self.state, self.error = "invalid", str(e)
 
-    def call_with_timeout(self, where, fn, *args, timeout=None) -> bool:
-        """Zavolá kód pluginu v samostatném vlákně a počká nejvýš timeout sekund (výchozí SETUP_TIMEOUT).
-        False = chyba nebo čas vypršel."""
-        timeout = SETUP_TIMEOUT if timeout is None else timeout
-        done = {}
+    def _read(self, folder):
+        path = folder / MANIFEST
+        _require(not (folder.is_symlink() or path.is_symlink()) and path.is_file(), f"invalid {MANIFEST}")
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_MANIFEST + 1)
+        _require(len(raw) <= MAX_MANIFEST, f"{MANIFEST} is too large")
+        m = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_object, parse_constant=_invalid_constant)
+        _require(isinstance(m, dict) and m.get("id") == self.id, "id must equal the folder name")
+        _local_text(m.get("name"), "name")
+        for key in ("author", "description"):
+            if key in m:
+                _local_text(m[key], key)
+        _text(m.get("version"), "version")
+        self.manifest = m
+        if m.get("format") != "normanmail-rules":
+            self.state = "legacy" if "format" not in m else "incompatible"
+            return
+        _require(type(m.get("api")) is int and m["api"] > 0, "api must be a positive integer")
+        minimum = m.get("min_app_version", "0")
+        _require(isinstance(minimum, str) and re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,6}){0,3}", minimum),
+                 "invalid min_app_version")
+        version = re.match(r"[0-9]+(?:\.[0-9]+)*", VERSION)
+        if m["api"] != API_VERSION or (version and _version_tuple(minimum) > _version_tuple(version[0])):
+            self.state = "incompatible"
+            return
+        permissions = m.get("permissions", [])
+        _require(isinstance(permissions, list) and len(permissions) <= len(PERMISSIONS)
+                 and all(isinstance(s, str) and s in PERMISSIONS for s in permissions)
+                 and len(set(permissions)) == len(permissions), "unknown or duplicate permission")
+        scopes = frozenset(permissions)
+        options = m.get("settings", {})
+        _require(isinstance(options, dict) and len(options) <= 16, "invalid plugin settings")
+        _require(not options or "plugin.settings" in scopes, "settings require plugin.settings")
+        for key, field in options.items():
+            _require(ID_RE.fullmatch(key) and isinstance(field, dict) and set(field) == {"label", "default"},
+                     "invalid plugin setting")
+            _local_text(field["label"], "setting label")
+            _text(field["default"], "setting default", empty=True)
+        rules = m.get("rules", [])
+        _require(isinstance(rules, list) and len(rules) <= 64, "invalid rules")
+        for rule in rules:
+            _validate_rule(rule, scopes, options)
+        self.scopes, self.options = scopes, options
+        for rule in rules:
+            self.rules.setdefault(rule["event"], []).append(rule)
+        # Schvalují se stejné bajty, ze kterých vznikla pravidla. Jiné soubory se nevyhodnocují.
+        self.digest = hashlib.sha256(raw).hexdigest()
 
-        def run():
-            try:
-                fn(*args)
-                done["ok"] = True
-            except Exception as e:
-                self.fail(where, e)
 
-        t = threading.Thread(target=run, name=f"plugin-{self.id}-{where}", daemon=True)
-        t.start()
-        t.join(timeout)
-        if t.is_alive():
-            self.error = f"{where}: did not finish within {timeout} s"
-            log.error("Plugin %s: %s", self.id, self.error)
+def _discover():
+    try:
+        folders = sorted(PLUGINS_DIR.iterdir())
+    except OSError:
+        return {}
+    return {folder.name: Plugin(folder) for folder in folders
+            if ID_RE.fullmatch(folder.name) and (folder.is_symlink() or folder.is_dir())}
+
+
+def _state():
+    try:
+        data = json.loads(STATE_FILE.read_text("utf-8"))
+        return data if isinstance(data, dict) and isinstance(data.get("plugins"), dict) else {"plugins": {}}
+    except (OSError, ValueError, RecursionError):
+        return {"plugins": {}}
+
+
+def _entry(state, plugin_id):
+    entry = state["plugins"].get(plugin_id)
+    return entry if isinstance(entry, dict) else {}
+
+
+def _save(state, plugin_id, **changes):
+    state["plugins"][plugin_id] = dict(_entry(state, plugin_id), **changes)
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), "utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def _settings(plugin, state):
+    values = _entry(state, plugin.id).get("rule_settings")
+    values = values if isinstance(values, dict) else {}
+    return {key: values[key] if isinstance(values.get(key), str) else field["default"]
+            for key, field in plugin.options.items()}
+
+
+def _matches(conditions, data, settings):
+    for condition in conditions:
+        actual = data.get(condition["field"])
+        value = condition["value"]
+        if isinstance(value, dict):
+            value = settings[value["setting"]]
+        if condition["op"] == "contains":
+            if not (value and isinstance(actual, (str, list, tuple)) and value in actual):
+                return False
+        elif type(actual) is not type(value) or actual != value:
             return False
-        return bool(done)
-
-    def post(self, fn, *args):
-        """Asynchronní volání (události, akce): vlastní vlákno pluginu, pořadí zůstává zachované."""
-        with _lock:
-            if self._queue is None:
-                self._queue = queue.Queue()
-                self._worker = threading.Thread(target=self._work, name=f"plugin-{self.id}", daemon=True)
-                self._worker.start()
-        self._queue.put((fn, args))
-
-    def _work(self):
-        while True:
-            fn, args = self._queue.get()
-            if fn is None:
-                return
-            self.call(getattr(fn, "__name__", "handler"), fn, *args)
-
-    def stop(self):
-        for t in self.timers:
-            t.cancel()
-        if self._queue is not None:
-            self._queue.put((None, ()))
+    return True
 
 
-class _Event(types.SimpleNamespace):
-    """Údaje události: atributy (event.account_id) i event.get("account_id"). Nové údaje mohou přibýt."""
-
-    def get(self, key, default=None):
-        return getattr(self, key, default)
-
-
-class _Timer:
-    def __init__(self, plugin, seconds, fn, delay):
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, args=(plugin, seconds, fn, delay),
-                                        name=f"plugin-{plugin.id}-timer", daemon=True)
-        self._thread.start()
-
-    def _run(self, plugin, seconds, fn, delay):
-        wait = seconds if delay is None else delay
-        while not self._stop.wait(wait):
-            plugin.call("timer", fn)
-            wait = seconds
-
-    def cancel(self):
-        self._stop.set()
-
-
-class Context:
-    """Rozhraní pro plugin (argument setup(ctx)). Popis: docs/plugins.md. Atributy začínající podtržítkem
-    a ctx.app nejsou stabilní rozhraní."""
-
-    api_version = API_VERSION
-    PluginError = PluginError
-    Rejected = Rejected
-
-    def __init__(self, plugin: Plugin):
-        self._plugin = plugin
-        self.id = plugin.id
-        self.manifest = dict(plugin.manifest)
-        self.version = str(plugin.manifest.get("version"))
-        self.plugin_dir = plugin.folder
-        self.data_dir = PLUGIN_DATA / plugin.id
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.app_data_dir = DATA_DIR
-        self.app_version = VERSION
-        self.platform = "macos" if sys.platform == "darwin" else "windows" if sys.platform == "win32" else sys.platform
-        self.portable = bool(store.portable_dir())
-        self.log = _plugin_logger(plugin.id, self.data_dir)
-
-    # -------------------------------------------------------------- registrace
-
-    def on(self, event, fn=None):
-        """Obsluha události; jde použít i jako dekorátor @ctx.on("shutdown")."""
-        if event not in EVENTS:
-            raise PluginError(f"unknown event {event!r} (known: {', '.join(EVENTS)})")
-        if fn is None:
-            return lambda f: self.on(event, f)
-        self._plugin.handlers.setdefault(event, []).append(fn)
-        return fn
-
-    def filter(self, name, fn=None):
-        """Filtr: fn(hodnota, event) vrací novou hodnotu (None = beze změny), nebo vyhodí ctx.Rejected."""
-        if name not in FILTERS:
-            raise PluginError(f"unknown filter {name!r} (known: {', '.join(FILTERS)})")
-        if fn is None:
-            return lambda f: self.filter(name, f)
-        self._plugin.filters.setdefault(name, []).append(fn)
-        return fn
-
-    def settings_page(self, html: str, handler=None):
-        """Vlastní HTML nastavení a volitelná obsluha zpráv ze stránky (JSON → JSON)."""
-        if not isinstance(html, str) or (handler is not None and not callable(handler)):
-            raise PluginError("settings_page expects HTML and an optional callable")
-        self._plugin.page_html = html
-        self._plugin.page_handler = handler
-
-    # -------------------------------------------------------------- nastavení a tajemství
-
-    @property
-    def settings(self) -> dict:
-        return load_state().get(self.id, {}).get("settings", {})
-
-    def setting(self, key, default=None):
-        return self.settings.get(key, default)
-
-    def set_setting(self, key, value):
-        """Volitelné místní úložiště hodnot JSON. Na hesla použijte set_secret."""
-        with _lock:
-            settings = dict(load_state().get(self.id, {}).get("settings", {}), **{key: value})
-            _update_state(self.id, settings=settings)
-
-    def get_secret(self, name):
-        """Tajný údaj pluginu (heslo, token) ze systémové klíčenky; bez klíčenky ze souboru v data_dir."""
-        return get_secret(self.id, name)
-
-    def set_secret(self, name, value):
-        set_secret(self.id, name, value)
-
-    def delete_secret(self, name):
-        delete_secret(self.id, name)
-
-    # -------------------------------------------------------------- hlášení
-
-    def set_status(self, text, level="info"):
-        """Stav pluginu v Nastavení → Pluginy (např. „Synchronizováno 10:42“). level: info | ok | error."""
-        self._plugin.status = (str(text), level if level in ("info", "ok", "error") else "info") if text else None
-
-    def notify(self, text, error=False):
-        """Krátké hlášení dole v okně aplikace."""
-        if _app is not None:
-            _app.syncer.notice(str(text), level="error" if error else "info")
-        else:
-            self.log.info("%s", text)
-
-    # -------------------------------------------------------------- vlákna
-
-    def every(self, seconds, fn, delay=None):
-        """Volá fn() každých seconds sekund (první volání po delay, jinak po seconds). Vrací objekt s cancel()."""
-        if seconds < 1:
-            raise PluginError("every(): interval must be at least 1 s")
-        timer = _Timer(self._plugin, seconds, fn, delay)
-        self._plugin.timers.append(timer)
-        return timer
-
-    def run_in_background(self, fn, *args):
-        """Spustí fn(*args) ve vlákně pluginu (stejné jako události; běží postupně)."""
-        self._plugin.post(fn, *args)
-
-    # -------------------------------------------------------------- aplikace a data
-
-    @property
-    def ready(self) -> bool:
-        return _app is not None
-
-    @property
-    def app(self):
-        """Modul app (jádro aplikace) po události ready, jinak None. Vnitřní rozhraní, mezi verzemi se mění."""
-        return _app
-
-    @property
-    def database(self):
-        """Otevřená databáze (db.Database) po události ready, jinak None. Vnitřní rozhraní."""
-        return _app.database if _app is not None else None
-
-    def export_user_data(self, dest, key, since=None) -> str:
-        """Uživatelská data (nastavení, účty bez hesel, pravidla, složky aplikace, ToDo, tagy, odložení, naučený
-        filtr) do souboru dest zašifrovaného klíčem key (32 bajtů). since: kurzor z předchozího exportu = jen
-        změny od té doby. Vrací kurzor pro příští export. Jen po ready. Viz docs/plugins.md."""
-        return _app_call("export_user_data", dest, key, since)
-
-    def import_user_data(self, src, key) -> dict:
-        """Sloučí uživatelská data ze souboru src (z export_user_data jiného počítače): u každého záznamu vyhraje
-        novější změna. Vrací souhrn (applied, unchanged, skipped, settings…). Jen po ready."""
-        return _app_call("import_user_data", src, key)
-
-    def derive_key(self, passphrase, salt) -> bytes:
-        """32bajtový klíč z hesla (scrypt) – pro export_user_data / import_user_data."""
-        import usersync
-        try:
-            return usersync.derive_key(passphrase, salt)
-        except usersync.SyncError as e:
-            raise PluginError(str(e))
-
-    def stage_file(self, relpath, src):
-        """Připraví výměnu souboru datové složky (např. accounts.json) – src je cesta nebo bajty. Použije se
-        při příštím spuštění (v setup hned). Dosavadní soubor zůstane jako <název>.bak."""
-        stage_file(relpath, src, self.id)
-
-    def restart(self):
-        """Zavře okno a spustí aplikaci znovu (použijí se připravené soubory). Jen po ready."""
-        request_restart()
-
-
-def _plugin_logger(plugin_id, data_dir: Path):
-    """Logger pluginu: zapisuje do data_dir/plugin.log (sestavená aplikace nemá konzoli)."""
-    logger = logging.getLogger(f"mailer.plugin.{plugin_id}")
-    if not logger.handlers:
-        path = data_dir / LOG_NAME
-        try:
-            if path.exists() and path.stat().st_size > LOG_MAX:
-                os.replace(path, path.with_name(LOG_NAME + ".1"))
-            handler = logging.FileHandler(path, encoding="utf-8", delay=True)
-            handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-            logger.addHandler(handler)
-        except OSError:
-            pass
-        logger.setLevel(logging.INFO)
-    return logger
-
-
-# ---------------------------------------------------------------------------------------------- tajné údaje
-
-def _secrets_file(plugin_id) -> Path:
-    return PLUGIN_DATA / plugin_id / "secrets.json"
-
-
-def get_secret(plugin_id, name):
-    if store.KEYRING_OK:
-        try:
-            return store.keyring.get_password(SECRET_SERVICE.format(id=plugin_id), name)
-        except Exception as e:
-            raise PluginError(f"keyring: {e}")
-    return _read_json(_secrets_file(plugin_id), {}).get(name)
-
-
-def set_secret(plugin_id, name, value):
-    if value is None:
-        return delete_secret(plugin_id, name)
-    if store.KEYRING_OK:
-        store.keyring.set_password(SECRET_SERVICE.format(id=plugin_id), name, str(value))
+def _run(plugin, event, data, message=None):
+    if event not in plugin.rules:
         return
-    with _lock:
-        data = _read_json(_secrets_file(plugin_id), {})
-        data[name] = str(value)
-        _write_json(_secrets_file(plugin_id), data)
-
-
-def delete_secret(plugin_id, name):
-    if store.KEYRING_OK:
-        try:
-            store.keyring.delete_password(SECRET_SERVICE.format(id=plugin_id), name)
-        except Exception:
-            pass
+    scope, fields = EVENTS[event]
+    if scope and scope not in plugin.scopes:
         return
-    with _lock:
-        data = _read_json(_secrets_file(plugin_id), {})
-        if data.pop(name, None) is not None:
-            _write_json(_secrets_file(plugin_id), data)
-
-
-# ---------------------------------------------------------------------------------------------- uživatelská data
-
-def _app_call(name, *args):
-    if _app is None:
-        raise PluginError(f"{name}() is available after the ready event")
-    import usersync
-    try:
-        return getattr(_app, name)(*args)
-    except usersync.SyncError as e:
-        raise PluginError(str(e))
-
-
-# ---------------------------------------------------------------------------------------------- výměna souborů
-
-def _check_relpath(relpath) -> str:
-    rel = Path(str(relpath).replace("\\", "/"))
-    if rel.is_absolute() or rel.anchor or not rel.parts or any(p in ("", ".", "..") for p in rel.parts) or ":" in str(relpath):
-        raise PluginError(f"invalid path {relpath!r} (must be relative to the data folder)")
-    if rel.parts[0] in PROTECTED or rel.parts[0].startswith(PROTECTED_PREFIXES) or rel.name.endswith(".lock"):
-        raise PluginError(f"{relpath!r} cannot be replaced by a plugin"
-                          + (" (use import_user_data)" if rel.parts[0].startswith(PROTECTED_PREFIXES[1:])
-                             or rel.parts[0] == "accounts.json" else ""))
-    return rel.as_posix()
-
-
-def _add_staged(rel, staged: Path, plugin_id):
-    with _lock:
-        entries = [e for e in _read_json(STAGED_LIST, []) if isinstance(e, dict) and e.get("target") != rel]
-        for e in _read_json(STAGED_LIST, []):  # starší příprava stejného souboru je zbytečná
-            if isinstance(e, dict) and e.get("target") == rel:
-                (STAGING / str(e.get("file"))).unlink(missing_ok=True)
-        entries.append({"target": rel, "file": staged.name, "plugin": plugin_id, "time": time.time()})
-        _write_json(STAGED_LIST, entries)
-    log.info("Plugin %s připravil výměnu %s", plugin_id, rel)
-
-
-def stage_file(relpath, src, plugin_id):
-    rel = _check_relpath(relpath)
-    STAGING.mkdir(parents=True, exist_ok=True)
-    staged = STAGING / f"file.{secrets.token_hex(6)}"
-    if isinstance(src, (bytes, bytearray)):
-        staged.write_bytes(bytes(src))
-    else:
-        shutil.copyfile(src, staged)
-    _add_staged(rel, staged, plugin_id)
-
-
-def staged_changes() -> list:
-    return [e for e in _read_json(STAGED_LIST, []) if isinstance(e, dict)]
-
-
-def _backup(path: Path):
-    """Dosavadní soubor → <název>.bak (předchozí záloha se přepíše)."""
-    if path.exists():
-        os.replace(path, path.with_name(path.name + ".bak"))
-
-
-def apply_staged():
-    """Vymění připravené soubory. Volá se při spuštění dřív, než aplikace otevře databázi a účty."""
-    entries = staged_changes()
-    if not entries:
-        return []
-    applied = []
-    for e in entries:
-        src = STAGING / str(e.get("file"))
-        try:
-            rel = _check_relpath(e.get("target"))
-            if not src.is_file():
+    visible = {key: data[key] for key, permission in fields.items()
+               if key in data and (permission is None or permission in plugin.scopes)}
+    for rule in plugin.rules[event]:
+        if not _matches(rule.get("when", []), visible, plugin.settings):
+            continue
+        for action in rule["actions"]:
+            name = action["op"]
+            if ACTIONS[name] not in plugin.scopes:
                 continue
-            target = DATA_DIR / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _backup(target)
-            os.replace(src, target)
-            applied.append(rel)
-            log.info("Vyměněno %s (plugin %s)", rel, e.get("plugin"))
-        except Exception as ex:
-            log.error("Výměnu %s nejde provést: %s", e.get("target"), ex)
-            src.unlink(missing_ok=True)
-    STAGED_LIST.unlink(missing_ok=True)
-    return applied
-
-
-# ---------------------------------------------------------------------------------------------- načtení
-
-def discover() -> dict:
-    """Projde složku plugins a vrátí {id: Plugin} (bez načtení kódu; vypnuté = stav disabled)."""
-    found = {}
-    try:
-        folders = sorted(p for p in PLUGINS_DIR.iterdir() if p.is_dir() and not p.name.startswith((".", "_")))
-    except OSError:
-        folders = []
-    for folder in folders:
-        p = Plugin(folder)
-        try:
-            p.manifest = read_manifest(folder)
-        except PluginError as e:
-            p.state, p.error = "invalid", str(e)
-        found[p.id] = p
-    return found
-
-
-class _SourceLoader(importlib.machinery.SourceFileLoader):
-    """Kód pluginu vždy ze zdrojového souboru, který je v otisku: nečte ani nezapisuje __pycache__
-    (podvržený .pyc se stejnou hlavičkou by Python jinak načetl místo schváleného zdroje)."""
-
-    def get_code(self, fullname):
-        return compile(self.get_data(self.path), self.path, "exec", dont_inherit=True)
-
-    def set_data(self, *args, **kwargs):
-        pass
-
-
-class _PluginFinder:
-    """Importy uvnitř pluginu (from . import helper): jen soubory .py a zkompilovaná rozšíření ze složky
-    pluginu – nikdy samostatné .pyc ani __pycache__. Co tam není, skončí ModuleNotFoundError (jinak by modul
-    hledal běžný import a ten .pyc bez zdroje načíst umí)."""
-
-    def __init__(self, prefix, folder: Path):
-        self.prefix, self.folder = prefix, folder
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname != self.prefix and not fullname.startswith(self.prefix + "."):
-            return None
-        parts = fullname.split(".")[1:]
-        base = self.folder.joinpath(*parts) if parts else self.folder
-        if not parts:
-            init, search = self.folder / ENTRY, [str(self.folder)]
-        elif (base / "__init__.py").is_file():
-            init, search = base / "__init__.py", [str(base)]
-        elif base.with_name(base.name + ".py").is_file():
-            init, search = base.with_name(base.name + ".py"), None
-        else:
-            for suffix in importlib.machinery.EXTENSION_SUFFIXES:  # .pyd / .so (jsou v otisku)
-                ext = base.with_name(base.name + suffix)
-                if ext.is_file():
-                    return importlib.util.spec_from_file_location(
-                        fullname, ext, loader=importlib.machinery.ExtensionFileLoader(fullname, str(ext)))
-            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
-        return importlib.util.spec_from_file_location(fullname, init, loader=_SourceLoader(fullname, str(init)),
-                                                      submodule_search_locations=search)
-
-
-def _load_module(p: Plugin):
-    """plugin.py jako balíček (relativní importy dalších souborů pluginu fungují), jen ze zdrojových souborů."""
-    name = f"normanmail_plugin_{p.id.replace('-', '_')}"
-    for mod in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
-        del sys.modules[mod]  # opakované načtení (testy): nic ze starší verze pluginu
-    sys.meta_path[:] = [f for f in sys.meta_path if not (isinstance(f, _PluginFinder) and f.prefix == name)]
-    finder = _PluginFinder(name, p.folder)
-    sys.meta_path.insert(0, finder)
-    spec = finder.find_spec(name)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(name, None)
-        sys.meta_path.remove(finder)
-        raise
-    return module
-
-
-def _mark_starting(plugin_id):
-    try:
-        if plugin_id:
-            STARTING.write_text(plugin_id, "utf-8")
-        else:
-            STARTING.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _check_crash():
-    """Aplikace minule skončila uprostřed setup / ready pluginu (pád, zaseknutí): plugin vypnout."""
-    try:
-        crashed = STARTING.read_text("utf-8").strip()
-    except OSError:
-        return
-    _mark_starting(None)
-    if ID_RE.match(crashed):
-        log.error("Plugin %s minule nedokončil spuštění – vypínám ho", crashed)
-        _update_state(crashed, enabled=False, note="crashed")
+            if name == "status":
+                plugin.status = action["text"]
+            elif name == "notify" and _app is not None:
+                _app.syncer.notice(action["text"], level="info")
+            elif name == "set_header" and message is not None:
+                # Doplní metadatovou hlavičku pluginu. Obálka i standardní MIME hlavičky jsou mimo dosah.
+                header = f"X-NormanMail-{plugin.id}.{action['name'][2:]}"
+                if header in message:
+                    message.replace_header(header, action["value"])
+                else:
+                    message[header] = action["value"]
+            elif name == "reject" and message is not None:
+                raise Rejected(action["text"])
 
 
 def startup(safe_mode=None):
-    """Před otevřením databáze: najde pluginy, načte povolené, zavolá setup(ctx) a vymění připravené soubory."""
-    global _safe_mode, _started, _plugins
-    _safe_mode = safe_mode_requested() if safe_mode is None else safe_mode
-    _started = True
-    _check_crash()
-    found = discover()
-    state = load_state()
-    dev = os.environ.get("NORMANMAIL_PLUGIN_DEV") == "1"  # vývoj pluginu: změněný kód se nemusí znovu povolovat
+    global _safe_mode, _started, _app
     with _lock:
-        _plugins = found
-    for p in found.values():
-        st = state.get(p.id, {})
-        p.start_entry = st
-        if p.state == "invalid" or not st.get("enabled"):
-            continue
+        _active.clear()
+        _app = None
+        _safe_mode = (("--safe-mode" in sys.argv[1:] or os.environ.get("NORMANMAIL_SAFE_MODE") == "1")
+                      if safe_mode is None else safe_mode)
+        _started = True
+
+
+def ready(app_module):
+    global _app
+    with _lock:
+        if not _started:
+            return
+        _app = app_module
         if _safe_mode:
-            p.state = "safe_mode"
-            continue
-        if int(p.manifest.get("api", 1)) > API_VERSION or \
-                _version_tuple(p.manifest.get("min_app_version", "0")) > _version_tuple(VERSION):
-            p.state = "incompatible"
-            continue
-        if not dev and fingerprint(p.folder) != st.get("hash"):
-            p.state = "changed"
-            continue
-        _start_plugin(p)
-    if not _safe_mode:
-        apply_staged()
+            return
+        state = _state()
+        for plugin in _discover().values():
+            entry = _entry(state, plugin.id)
+            if plugin.digest and entry.get("enabled") is True and entry.get("hash") == plugin.digest:
+                _activate(plugin, state)
 
 
-def _start_plugin(p: Plugin):
-    _mark_starting(p.id)
-    try:
-        p.module = _load_module(p)
-        p.ctx = Context(p)
-        setup = getattr(p.module, "setup", None)
-        if not callable(setup):
-            raise PluginError(f"{ENTRY} has no setup(ctx) function")
-        if p.call_with_timeout("setup", setup, p.ctx):
-            p.state, p.error = "loaded", None
-        else:
-            p.state = "error"
-            p.stop()
-    except Exception as e:
-        p.state = "error"
-        p.fail("load", e)
-    finally:
-        _mark_starting(None)
-
-
-def loaded() -> list:
-    with _lock:
-        return [p for p in _plugins.values() if p.state == "loaded"]
-
-
-def ready(app_module, quit_fn=None):
-    """Jádro aplikace je načtené (databáze otevřená), synchronizace ještě neběží."""
-    global _app, _quit
-    _app, _quit = app_module, quit_fn
-    for p in loaded():
-        for fn in p.handlers.get("ready", []):
-            _mark_starting(p.id)
-            p.call_with_timeout("ready", fn, _Event(name="ready"))
-            _mark_starting(None)
-
-
-def wants(event) -> bool:
-    """Má některý načtený plugin obsluhu události? (aby se údaje pro ni nepřipravovaly zbytečně)"""
-    return any(p.handlers.get(event) for p in loaded())
-
-
-def emit(event, **data):
-    """Událost pro pluginy. Obsluhy běží ve vláknech pluginů – volající na ně nečeká."""
-    for p in loaded():
-        for fn in p.handlers.get(event, []):
-            p.post(fn, _Event(name=event, **data))
-
-
-def apply_filter(name, value, **data):
-    """Filtr: hodnotu postupně upraví pluginy. Rejected se předá volajícímu, jiné chyby se jen zaznamenají."""
-    for p in loaded():
-        for fn in p.filters.get(name, []):
-            result = p.call(name, fn, value, _Event(name=name, **data))
-            if result is not None:
-                value = result
-    return value
+def _activate(plugin, state):
+    plugin.settings = _settings(plugin, state)
+    _run(plugin, "ready", {})
+    _active[plugin.id] = plugin
 
 
 def shutdown():
-    """Po zavření okna: událost shutdown (s časovým limitem), zastavení časovačů a vláken pluginů."""
-    for p in loaded():
-        for t in p.timers:
-            t.cancel()
-        for fn in p.handlers.get("shutdown", []):
-            p.call_with_timeout("shutdown", fn, _Event(name="shutdown", restart=_restart), timeout=SHUTDOWN_TIMEOUT)
-        p.stop()
-
-
-def request_restart():
-    global _restart
-    _restart = True
-    if _quit is not None:
-        threading.Timer(0.3, _quit).start()
-
-
-def restart_requested() -> bool:
-    return _restart
-
-
-# ---------------------------------------------------------------------------------------------- Nastavení → Pluginy
-
-def _status(pid, run, fresh, st) -> str:
-    """Stav pluginu pro Nastavení (viz docs/plugins.md, „Stavy pluginu“)."""
-    enabled = bool(st.get("enabled"))
-    if fresh is None:
-        return "removed"
-    if fresh.state == "invalid":
-        return "invalid"
-    if run is None or run.state in ("disabled", "invalid"):
-        return "pending" if enabled else "disabled"  # přidaný / povolený až po spuštění
-    start = run.start_entry
-    if (enabled, st.get("hash")) != (bool(start.get("enabled")), start.get("hash")):
-        if enabled:
-            return "safe_mode" if _safe_mode else "pending"
-        return "pending_disable" if run.state == "loaded" else "disabled"
-    return run.state
-
-
-def info(lang=None) -> dict:
-    """Stav pro rozhraní: nalezené pluginy (i nově přidané od spuštění) a jejich nastavení."""
-    state = load_state()
+    global _started, _app
     with _lock:
-        running = dict(_plugins)
-    current = discover()
-    items = []
-    for pid in sorted(set(running) | set(current)):
-        run, fresh = running.get(pid), current.get(pid)
-        p = fresh or run
-        st = state.get(pid, {})
-        status = _status(pid, run, fresh, st)
-        m = p.manifest
-        live = run if run is not None and run.state == "loaded" else None
-        error = fresh.error if fresh is not None and fresh.state == "invalid" else (run.error if run else None)
-        items.append({
-            "id": pid, "name": localize(m.get("name", pid), lang) or pid, "version": str(m.get("version", "")),
-            "author": localize(m.get("author"), lang), "description": localize(m.get("description"), lang),
-            "homepage": str(m.get("homepage", "")), "enabled": bool(st.get("enabled")), "state": status,
-            "note": st.get("note"), "error": error,
-            "status": ({"text": live.status[0], "level": live.status[1]} if live and live.status else None),
-            "has_page": status == "loaded" and bool(live.page_html),
-        })
-    staged = [e.get("target") for e in staged_changes()]
-    return {"plugins": items, "safe_mode": _safe_mode, "folder": str(PLUGINS_DIR), "api_version": API_VERSION,
-            "staged": staged,
-            "restart_needed": bool(staged and not _safe_mode)
-            or any(i["state"] in ("pending", "pending_disable") for i in items)}
+        for plugin in _active.values():
+            _run(plugin, "shutdown", {})
+        _active.clear()
+        _started = False
+        _app = None
 
 
-def set_enabled(plugin_id, enabled: bool):
-    """Povolení / zákaz pluginu (projeví se po restartu). Při povolení se uloží otisk jeho souborů."""
-    folder = PLUGINS_DIR / plugin_id
-    if not ID_RE.match(plugin_id or "") or not folder.is_dir():
-        raise PluginError("not found")
-    if enabled:
-        read_manifest(folder)
-        _update_state(plugin_id, enabled=True, hash=fingerprint(folder), note=None)
-    else:
-        _update_state(plugin_id, enabled=False, note=None)
-
-
-def _page_plugin(plugin_id):
+def wants(event):
     with _lock:
-        p = _plugins.get(plugin_id)
-    if not p or p.state != "loaded" or not p.page_html or not load_state().get(plugin_id, {}).get("enabled"):
-        raise PluginError("not available")
-    return p
+        return any(event in plugin.rules for plugin in _active.values())
 
 
-def settings_page(plugin_id):
-    return _page_plugin(plugin_id).page_html
+def emit(event, **data):
+    with _lock:
+        for plugin in _active.values():
+            if event == "messages_stored" and event in plugin.rules:
+                for record in data["messages"]:
+                    senders = record.get("from") or []
+                    _run(plugin, event, {"account_id": data["account_id"], "folder": data["folder"],
+                                         "subject": record.get("subject"),
+                                         "sender": senders[0]["addr"] if senders else ""})
+            elif event == "settings_changed" and event in plugin.rules:
+                for key in data["keys"]:
+                    _run(plugin, event, {"key": key})
+            else:
+                _run(plugin, event, data)
 
 
-def page_message(plugin_id, message):
-    p = _page_plugin(plugin_id)
-    if not p.page_handler:
-        raise PluginError("not available")
-    try:
-        return p.page_handler(message)
-    except Rejected:
-        raise
-    except Exception as e:
-        p.fail("settings_page", e)
-        raise Rejected(str(e)) from e
+def apply_filter(name, message, **data):
+    with _lock:
+        if name == "before_send":
+            data = {**data, "subject": str(message.get("Subject", ""))}
+        for pid in sorted(_active):
+            _run(_active[pid], name, data, message)
+        return message
+
+
+def info(lang=None):
+    found = _discover()
+    with _lock:
+        state = _state()
+        items = []
+        for pid in sorted(found.keys() | _active.keys()):
+            p = found.get(pid)
+            live = _active.get(pid)
+            entry = _entry(state, pid)
+            enabled = entry.get("enabled") is True
+            if not p:
+                status = "removed"
+                m = live.manifest
+            else:
+                m, status = p.manifest, p.state
+                if p.digest and enabled:
+                    if entry.get("hash") != p.digest:
+                        status = "changed"
+                    elif _safe_mode:
+                        status = "safe_mode"
+                    elif live:
+                        status = "loaded"
+                    else:
+                        status = "disabled"
+            homepage = m.get("homepage")
+            items.append({
+                "id": pid, "name": _localize(m.get("name"), lang) or pid, "version": m.get("version", ""),
+                "author": _localize(m.get("author"), lang), "description": _localize(m.get("description"), lang),
+                "homepage": homepage if isinstance(homepage, str) and homepage.startswith(("https://", "http://")) else "",
+                "enabled": enabled and bool(p and p.digest), "running": live is not None, "state": status,
+                "error": p.error if p else None, "status": live.status if live else None,
+                "permissions": sorted(p.scopes) if p else [], "approval": p.digest if p else None,
+                "previous_permissions": (
+                    sorted(live.scopes) if live and (p is None or live.digest != p.digest) else None
+                ),
+                "settings": [{"id": key, "label": _localize(p.options[key]["label"], lang), "value": val}
+                             for key, val in _settings(p, state).items()] if p and live and p.digest == live.digest else [],
+            })
+        return {"plugins": items, "folder": str(PLUGINS_DIR), "safe_mode": _safe_mode, "api_version": API_VERSION}
+
+
+def statuses():
+    with _lock:
+        return {pid: plugin.status for pid, plugin in _active.items() if plugin.status}
+
+
+def set_enabled(plugin_id, enabled, approval=None):
+    _require(ID_RE.fullmatch(plugin_id), "not found")
+    with _lock:
+        folder = PLUGINS_DIR / plugin_id
+        _require(folder.is_dir() or plugin_id in _active, "not found")
+        state = _state()
+        if not enabled:
+            _save(state, plugin_id, enabled=False)
+            _active.pop(plugin_id, None)
+            return
+        p = Plugin(folder)
+        _require(p.digest is not None, p.error or "plugin format is not supported")
+        _require(approval == p.digest, "plugin has changed; review its permissions again")
+        _save(state, plugin_id, enabled=True, hash=p.digest, note=None)
+        if _started and _app is not None and not _safe_mode:
+            live = _active.get(plugin_id)
+            if live is None or live.digest != p.digest:
+                _activate(p, state)
+
+
+def update_settings(plugin_id, approval, values):
+    with _lock:
+        plugin = _active.get(plugin_id)
+        _require(plugin is not None and "plugin.settings" in plugin.scopes, "not available")
+        _require(plugin.digest == approval, "plugin has changed; reopen its settings")
+        _require(isinstance(values, dict) and values.keys() <= plugin.options.keys(), "unknown plugin setting")
+        state = _state()
+        settings = _settings(plugin, state)
+        for key, val in values.items():
+            _text(val, "setting value", empty=True)
+            settings[key] = val
+        _save(state, plugin_id, rule_settings=settings)
+        plugin.settings = settings

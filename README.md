@@ -45,7 +45,7 @@ Funkčně stejná aplikace jako pro Windows, jen s macOS protějšky systémový
 
 ### Lokální databáze (cache)
 
-Norman Mail si drží vlastní databázi metadat zpráv v souboru `mailer.db` ve složce dat (`%APPDATA%\NormanMail`, u starších instalací `%APPDATA%\Mailer`; SQLite). Je to jen **cache tohoto počítače**: po smazání se znovu stáhne ze serverů. Co nastavíte vy (nastavení, pravidla, složky aplikace, ToDo, tagy, ruční zařazení, odložení, naučený bayesovský filtr), je zvlášť v `userdata.db`, aby se to dalo přenášet a synchronizovat mezi počítači (pluginem, viz [Pluginy](#pluginy)). Verze bez `userdata.db` data při prvním spuštění jednou přesune.
+Norman Mail si drží vlastní databázi metadat zpráv v souboru `mailer.db` ve složce dat (`%APPDATA%\NormanMail`, u starších instalací `%APPDATA%\Mailer`; SQLite). Je to jen **cache tohoto počítače**: po smazání se znovu stáhne ze serverů. Co nastavíte vy (nastavení, pravidla, složky aplikace, ToDo, tagy, ruční zařazení, odložení, naučený bayesovský filtr), je zvlášť v `userdata.db`, aby se to dalo přenášet a synchronizovat mezi počítači. Verze bez `userdata.db` data při prvním spuštění jednou přesune.
 
 - **Seznamy zpráv se zobrazují okamžitě z databáze.** Synchronizace na pozadí (vlastní IMAP spojení, každou minutu a po každé akci) ze serveru jen doplňuje rozdíly: nové zprávy, smazané zprávy a změny příznaků provedené v jiných klientech. Nejdřív se synchronizuje doručená pošta všech účtů, potom ostatní složky. Historie velkých složek se dohrává po dávkách od nejnovějších zpráv. Když vypadne spojení (spánek počítače, bez sítě), nad seznamem se ukáže jedna věta, např. „Účty GMail a Prokoho jsou offline, snažím se navázat spojení.“, a aplikace se připojí sama. Konkrétní chyby (špatné heslo, port, certifikát) se dál hlásí u každého účtu zvlášť.
 - **Otevřené zprávy** (včetně příloh) se uloží celé, takže se podruhé otevřou bez stahování a jdou přečíst i offline. Výjimkou jsou zprávy větší než 25 MB.
@@ -136,7 +136,7 @@ Nastavení účtů je uložené v `%APPDATA%\NormanMail\` (instalace z doby do v
 
 ## Bezpečnost
 
-- Hesla se ukládají do **Správce pověření Windows** (přes knihovnu `keyring`), ne do souboru. Soubor `accounts.json` obsahuje jen nastavení serverů.
+- Hesla a obnovovací tokeny se ukládají do systémové klíčenky (Správce pověření Windows nebo Klíčenka macOS). Pokud systém klíčenku neposkytuje, přihlašovací údaje platí jen do ukončení aplikace. Při prvním načtení staršího souboru `accounts.json` aplikace dosavadní hesla přesune do klíčenky nebo do paměti.
 - Lokální databáze `mailer.db` (hlavičky, těla zpráv, kontakty) a `userdata.db` (nastavení, pravidla, ToDo…) jsou **šifrované** (SQLCipher, AES-256). Klíč instalované verze je náhodný a leží ve Správci pověření Windows – soubor zkopírovaný na jiný počítač nebo ze zálohy je bez něj nečitelný. Portable verze (a počítač bez funkční klíčenky) skládá klíč z poloviny v kódu a náhodné poloviny v souboru `mailer.key` vedle databáze, takže funguje na každém PC; chrání jen před tím, kdo má samotný soubor databáze. Proti programu spuštěnému pod stejným uživatelem Windows šifrování nechrání. Když databázi nejde přečíst (např. po přeinstalaci Windows chybí klíč), odloží se jako `mailer.db.unreadable-…`, založí se nová a zprávy se znovu stáhnou ze serveru. Dosavadní nešifrovaná databáze se při prvním spuštění jednou přešifruje.
 - Uložené heslo se posílá jen na server a pod jménem, pro které bylo zadané. Když v nastavení účtu změníte server, port, zabezpečení nebo uživatelské jméno, je potřeba heslo zadat znovu. U účtů přihlášených přes Google jsou servery a adresa pevně dané (Gmail) a z formuláře se měnit nedají.
 - Lokální server naslouchá pouze na `127.0.0.1` a odmítá cizí hlavičky Host a Origin (ochrana proti CSRF a DNS rebindingu).
@@ -146,13 +146,12 @@ Nastavení účtů je uložené v `%APPDATA%\NormanMail\` (instalace z doby do v
 
 ## Pluginy
 
-Pluginy přidávají aplikaci nové funkce nebo mění její chování, například synchronizují nastavení a uživatelská data mezi více počítači. Nejsou součástí aplikace ani tohoto repozitáře. Fungují stejně ve verzi pro Windows i pro macOS.
+Pluginy spouštějí deklarativní pravidla se schválenými oprávněními. Windows i macOS používají stejný formát.
 
-- **Instalace:** složku pluginu (se soubory `plugin.json` a `plugin.py`) zkopírujte do podsložky `plugins` datové složky (**Nastavení → Pluginy → Otevřít složku s pluginy**), v Nastavení → Pluginy ji povolte a restartujte aplikaci. Pluginy se načítají jen při spuštění.
-- **Bezpečnost:** povolený plugin běží se stejnými právy jako aplikace, tedy s přístupem k poště, heslům a souborům. Proto se žádný plugin nespustí sám. Aplikace si při povolení uloží otisk jeho souborů, a když se soubory změní, plugin se nenačte, dokud novou verzi znovu nepovolíte. Běžící plugin může v Nastavení zobrazit vlastní stránku v odděleném rámu.
-- **Nouzový režim:** `NormanMail.exe --safe-mode` (macOS `open -a NormanMail --args --safe-mode`, nebo proměnná `NORMANMAIL_SAFE_MODE=1`) spustí aplikaci bez pluginů. Plugin, během jehož spouštění aplikace minule skončila, se vypne sám.
-- **Synchronizace mezi počítači:** aplikace pluginům nabízí šifrovaný export a import uživatelských dat (bez cache pošty a bez hesel). Změny z více počítačů se slučují po jednotlivých záznamech: vyhraje novější změna, smazání se neztratí a starší kopie nic nepřepíše. Účet z jiného počítače vznikne bez hesla, a když se u něj změní server, uložené heslo se zahodí.
-- **Pro autory pluginů:** manifest, životní cyklus, rozhraní `ctx`, události, filtry, synchronizace uživatelských dat, výměna souborů při spuštění a doporučený postup pro synchronizaci mezi počítači popisuje [docs/plugins.md](docs/plugins.md).
+- **Instalace:** Složku s `plugin.json` zkopírujte do adresáře otevřeného přes **Nastavení → Pluginy → Otevřít složku s pluginy**. Vyberte plugin, zkontrolujte oprávnění a povolte ho. Povolení i vypnutí se projeví ihned.
+- **Přístup:** Aplikace zpřístupňuje jen operace a skupiny dat povolené v manifestu a schválené uživatelem. Po změně manifestu vyžádá nový souhlas. Starší Python pluginy vyžadují převod na nový formát.
+- **Nouzový režim:** `NormanMail.exe --safe-mode`, `open -a NormanMail --args --safe-mode` nebo proměnná `NORMANMAIL_SAFE_MODE=1` spustí aplikaci bez pluginů.
+- **Pro autory:** Seznam oprávnění a ukázku pravidel najdete v [dokumentaci pluginů](docs/plugins.md).
 
 ## Gmail – přihlášení přes Google (OAuth)
 
@@ -216,9 +215,9 @@ about.text: |
 | `langupdate.py` | Stažení oficiálních překladů z GitHub Releases a jejich aktualizace se zachováním úprav uživatele |
 | `tests/` | Testy (`.venv\Scripts\python -m unittest discover tests`) |
 | `tools/release.py`, `.github/workflows/release.yml` | Vydání nové verze (sestavení, podepsaný `latest.json`, GitHub release; automaticky přes GitHub Actions) |
-| `tools/make_icon.py` | Z předlohy `assets/mailer-256.png` vygeneruje `assets/mailer.ico`, logo 120×120 a ikony webu `site/` (potřebuje Pillow) |
+| `tools/make_icon.py` | Z předlohy `assets/mailer-256.png` vygeneruje zaoblené ikony `mailer.ico` a `mailer.icns`, logo 120×120 a ikony webu `site/` (potřebuje Pillow) |
 | `tools/i18n_add.py` | Pomocník pro přidání textů do obou vestavěných katalogů |
-| `plugins.py`, `docs/plugins.md` | Pluginy: načtení, rozhraní pro pluginy (`ctx`), události a filtry, Nastavení → Pluginy; dokumentace pro autory pluginů |
+| `plugins.py`, `docs/plugins.md` | Pluginy: deklarativní pravidla a oprávnění pluginů, Nastavení → Pluginy, dokumentace pro autory |
 | `db.py` | Lokální databáze: cache metadat a těl zpráv (`mailer.db`) a uživatelská data (`userdata.db`) |
 | `usersync.py` | Synchronizace uživatelských dat mezi počítači: sledování změn, šifrovaný export, slučující import |
 | `sync.py` | Synchronizace se servery na pozadí, probouzení odložených zpráv |

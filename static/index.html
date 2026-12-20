@@ -242,6 +242,28 @@
   </form>
 </dialog>
 
+<dialog id="reauthDialog" class="confirm" aria-labelledby="reauthTitle" aria-describedby="reauthAccount">
+  <form id="reauthForm">
+    <h2 id="reauthTitle" data-i18n="account.reauthTitle"></h2>
+    <p id="reauthAccount" class="note"></p>
+    <label id="reauthPasswordField">
+      <span data-i18n="account.password"></span>
+      <input id="reauthPassword" type="password" autocomplete="current-password">
+    </label>
+    <fieldset id="reauthGoogleConfig" class="google-config" hidden>
+      <legend data-i18n="account.reauthGoogleClient"></legend>
+      <label>Client ID<input id="reauthClientId" autocomplete="off"></label>
+      <label>Client Secret<input id="reauthClientSecret" type="password" autocomplete="off"></label>
+    </fieldset>
+    <p id="reauthStatus" class="note" role="status"></p>
+    <div class="dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-close data-i18n="common.cancel"></button>
+      <button id="reauthSubmit" type="submit" class="btn primary"></button>
+    </div>
+  </form>
+</dialog>
+
 <!-- Nastavení: skupiny | položky skupiny (složky / účty) | nastavení | pravidla -->
 <dialog id="settingsDialog" class="settings">
   <div class="settings-head">
@@ -313,6 +335,7 @@
           <p id="googleStatus" class="note"></p>
         </div>
         <p id="googleNameNote" class="note small" data-i18n="account.googleNameNote" hidden></p>
+        <p id="sessionCredentialsNote" class="note" data-i18n="account.sessionCredentials" hidden></p>
         <div class="grid2">
           <label class="pw-field"><span data-i18n="account.email"></span><input name="email" type="email" required autocomplete="off"></label>
           <label><span data-i18n="account.name"></span><input name="name" data-i18n-placeholder="account.namePlaceholder"></label>
@@ -507,7 +530,6 @@
         <div class="plugins-intro">
           <h3 data-i18n="plugins.title"></h3>
           <p class="note" data-i18n="plugins.intro"></p>
-          <p class="note bad" data-i18n="plugins.warning"></p>
           <p id="pluginsSafeMode" class="note bad" hidden data-i18n="plugins.safeMode"></p>
         </div>
         <section class="app-sub">
@@ -520,23 +542,27 @@
             </div>
             <div class="app-sub-buttons">
               <button type="button" class="btn" id="pluginsOpenFolder" data-i18n="plugins.openFolder"></button>
+              <button type="button" class="btn" id="pluginsRefresh" data-i18n="plugins.refresh"></button>
             </div>
           </div>
         </section>
-        <div class="plugin-restart" hidden>
-          <p class="note" data-i18n="plugins.restartNeeded"></p>
-          <p class="note plugin-staged" hidden></p>
-          <button type="button" class="btn primary" data-plugin-restart data-i18n="plugins.restart"></button>
-        </div>
       </div>
       <div data-panel="plugin">
         <h3><span id="pluginName"></span> <span id="pluginVersion" class="muted"></span></h3>
         <p id="pluginMeta" class="note"></p>
         <p id="pluginDescription" class="note plugin-description"></p>
         <p id="pluginState" class="note"></p>
-        <p id="pluginNote" class="note bad" hidden data-i18n="plugins.note.crashed"></p>
         <p id="pluginError" class="note bad plugin-error" hidden></p>
         <p id="pluginStatus" class="note" hidden></p>
+        <div id="pluginPreviousVersion" hidden>
+          <p class="note" data-i18n="plugins.previousVersion"></p>
+          <ul id="pluginPreviousPermissions"></ul>
+        </div>
+        <div id="pluginPermissionRequest">
+          <h4 data-i18n="plugins.permissions"></h4>
+          <ul id="pluginPermissions"></ul>
+          <p id="pluginPermissionsEmpty" class="note" data-i18n="plugins.permissionsEmpty"></p>
+        </div>
         <button type="button" id="pluginEnabled" role="switch" aria-checked="false" data-i18n-aria-label="plugins.enable"></button>
         <div id="pluginConfirm" class="plugin-confirm" hidden>
           <p class="note bad" id="pluginConfirmText"></p>
@@ -544,11 +570,10 @@
           <button type="button" class="btn" id="pluginConfirmNo" data-i18n="common.cancel"></button>
         </div>
         <button type="button" class="btn" id="pluginReenable" hidden data-i18n="plugins.reenable"></button>
-        <div class="plugin-restart" hidden>
-          <p class="note" data-i18n="plugins.restartNeeded"></p>
-          <button type="button" class="btn primary" data-plugin-restart data-i18n="plugins.restart"></button>
-        </div>
-        <div id="pluginPage"></div>
+        <form id="pluginSettingsForm" hidden>
+          <div id="pluginSettingsFields"></div>
+          <button type="submit" class="btn" data-i18n="common.save"></button>
+        </form>
       </div>
       <div data-panel="folder">
         <form id="folderForm" class="folder-form" autocomplete="off">

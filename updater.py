@@ -409,11 +409,6 @@ def install_on_exit():
         print("Aktualizaci nejde nainstalovat:", e.key, e.params)
 
 
-def restart_pending() -> bool:
-    """Po zavření okna se spustí nová verze (install(restart=True))."""
-    return _restart
-
-
 def relaunch():
     """Spustí novou verzi (po install(restart=True)) – až po zavření okna a odeslání čekajících zpráv."""
     if not _restart:

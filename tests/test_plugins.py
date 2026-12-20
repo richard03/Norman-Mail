@@ -1,466 +1,223 @@
-"""plugins.py: nalezení, povolení a otisk, setup / události / filtry, nastavení, výměna souborů, uživatelská data."""
-
+"""Enumerační, integrační a regresní testy deklarativních pluginů."""
+import hashlib
 import json
 import os
-import sys
 import tempfile
-import textwrap
-import time
 import unittest
+from email.message import EmailMessage
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("MAILER_DATA", tempfile.mkdtemp())
 
-import db  # noqa: E402
-import dbkey  # noqa: E402
 import plugins  # noqa: E402
-import store  # noqa: E402
-
-LOCAL_KEY = bytes(range(32))
-SYNC_KEY = bytes(range(100, 132))
-
-BASIC = '''
-import json
-
-def setup(ctx):
-    (ctx.data_dir / "setup.json").write_text(json.dumps({"ready": ctx.ready, "version": ctx.app_version}))
-    ctx.set_status("started", "ok")
-
-    @ctx.on("ready")
-    def ready(event):
-        (ctx.data_dir / "ready.txt").write_text("1")
-
-    @ctx.on("api_call")
-    def api_call(event):
-        with open(ctx.data_dir / "events.txt", "a") as f:
-            f.write(event.method + " " + event.path + "\\n")
-
-    @ctx.filter("before_send")
-    def stamp(msg, event):
-        if "blocked" in event.to:
-            raise ctx.Rejected("Blocked by plugin")
-        msg["X-Plugin"] = event.account["email"]
-        return msg
-
-    def handle(message):
-        if message.get("save"):
-            if not message.get("url"):
-                raise ctx.Rejected("URL required")
-            ctx.set_setting("url", message["url"])
-            ctx.set_secret("token", message["token"])
-        return {"url": ctx.setting("url", "")}
-
-    ctx.settings_page("<button>Custom</button>", handle)
-'''
-
-MANIFEST = {
-    "id": "basic", "name": {"en": "Basic", "cs": "Základní"}, "version": "1.0.0", "api": 1,
-    "description": "Test plugin",
-    "author": "Test author",
-}
 
 
-def wait_for(cond, timeout=5):
-    end = time.time() + timeout
-    while time.time() < end:
-        if cond():
-            return True
-        time.sleep(0.02)
-    return cond()
+MANIFEST = {"id": "test", "name": "Test", "version": "1.0", "format": "normanmail-rules", "api": 2}
 
 
-class PluginTestCase(unittest.TestCase):
-    """Každý test má vlastní datovou složku; klíčenka se nahradí souborem v plugin-data."""
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
-        paths = {"DATA_DIR": self.root, "PLUGINS_DIR": self.root / "plugins", "STATE_FILE": self.root / "plugins.json",
-                 "PLUGIN_DATA": self.root / "plugin-data", "STAGING": self.root / "plugin-staging",
-                 "STAGED_LIST": self.root / "plugin-staging" / "staged.json",
-                 "STARTING": self.root / "plugin-starting"}
-        for name, value in paths.items():
-            p = mock.patch.object(plugins, name, value)
-            p.start()
-            self.addCleanup(p.stop)
-        for target, attr, value in ((store, "KEYRING_OK", False), (db, "DB_FILE", self.root / "mailer.db"),
-                                    (plugins, "_plugins", {}), (plugins, "_app", None), (plugins, "_quit", None),
-                                    (plugins, "_restart", False), (plugins, "_safe_mode", False)):
-            p = mock.patch.object(target, attr, value)
-            p.start()
-            self.addCleanup(p.stop)
-        p = mock.patch.object(dbkey, "get_key", lambda data_dir=None: LOCAL_KEY)
-        p.start()
-        self.addCleanup(p.stop)
-        self.addCleanup(self._stop_plugins)
-
-    def _stop_plugins(self):
-        for p in plugins._plugins.values():
-            p.stop()
-
-    def make_plugin(self, pid="basic", code=BASIC, manifest=None):
-        folder = self.root / "plugins" / pid
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "plugin.json").write_text(json.dumps(dict(manifest or MANIFEST, id=pid)), "utf-8")
-        (folder / "plugin.py").write_text(textwrap.dedent(code), "utf-8")
-        return folder
-
-    def data(self, pid="basic"):
-        return self.root / "plugin-data" / pid
+def rule(event, op="status", **action):
+    return {"event": event, "actions": [{"op": op, **action}]}
 
 
-class DiscoveryTest(PluginTestCase):
-    def test_manifest_validation(self):
-        self.make_plugin()
-        bad = self.make_plugin("bad")
-        (bad / "plugin.json").write_text(json.dumps({"id": "other", "name": "X", "version": "1"}))
-        (self.root / "plugins" / "nocode").mkdir()
-        (self.root / "plugins" / "nocode" / "plugin.json").write_text(json.dumps({"id": "nocode", "name": "N", "version": "1"}))
-        found = plugins.discover()
-        self.assertEqual(found["basic"].state, "disabled")
-        self.assertEqual(found["bad"].state, "invalid")
-        self.assertIn("folder name", found["bad"].error)
-        self.assertIn("plugin.py", found["nocode"].error)
-        self.assertTrue(bad.exists())
-
-    def test_localize(self):
-        self.assertEqual(plugins.localize({"en": "Basic", "cs": "Základní"}, "cs"), "Základní")
-        self.assertEqual(plugins.localize({"en": "Basic", "cs": "Základní"}, "de"), "Basic")
-        self.assertEqual(plugins.localize({"cs": "Jen česky"}, "de"), "Jen česky")
-        self.assertEqual(plugins.localize("Plain", "cs"), "Plain")
-
-    def test_fingerprint_ignores_cache_and_hidden_files(self):
-        folder = self.make_plugin()
-        h = plugins.fingerprint(folder)
-        (folder / "__pycache__").mkdir()
-        (folder / "__pycache__" / "plugin.cpython-313.pyc").write_bytes(b"x")
-        (folder / ".DS_Store").write_bytes(b"x")
-        self.assertEqual(plugins.fingerprint(folder), h)
-        (folder / "helper.py").write_text("X = 1")
-        self.assertNotEqual(plugins.fingerprint(folder), h)
-
-
-class StartupTest(PluginTestCase):
-    def test_disabled_plugin_is_not_loaded(self):
-        self.make_plugin()
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["basic"].state, "disabled")
-        self.assertFalse((self.data() / "setup.json").exists())
-
-    def test_enabled_plugin_runs_setup_before_ready(self):
-        self.make_plugin()
-        plugins.set_enabled("basic", True)
-        plugins.startup(safe_mode=False)
-        p = plugins._plugins["basic"]
-        self.assertEqual(p.state, "loaded", p.error)
-        self.assertEqual(json.loads((self.data() / "setup.json").read_text())["ready"], False)
-        plugins.ready(types_app())
-        self.assertTrue((self.data() / "ready.txt").exists())
-        self.assertFalse(plugins.STARTING.exists())
-
-    def test_changed_files_need_new_approval(self):
-        folder = self.make_plugin()
-        plugins.set_enabled("basic", True)
-        (folder / "plugin.py").write_text(BASIC + "\n# změna\n", "utf-8")
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["basic"].state, "changed")
-        self.assertFalse((self.data() / "setup.json").exists())
-        plugins.set_enabled("basic", True)  # „Povolit novou verzi“
-        self.assertEqual(plugins.info("en")["plugins"][0]["state"], "pending")
-        with mock.patch.dict(os.environ, {"NORMANMAIL_PLUGIN_DEV": "1"}):
-            (folder / "plugin.py").write_text(BASIC + "\n# další změna\n", "utf-8")
-            plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["basic"].state, "loaded")
-
-    def test_incompatible_and_safe_mode(self):
-        self.make_plugin("future", manifest=dict(MANIFEST, api=plugins.API_VERSION + 1))
-        self.make_plugin("newer", manifest=dict(MANIFEST, min_app_version="999.0"))
-        self.make_plugin()
-        for pid in ("future", "newer", "basic"):
-            plugins.set_enabled(pid, True)
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["future"].state, "incompatible")
-        self.assertEqual(plugins._plugins["newer"].state, "incompatible")
-        self._stop_plugins()
-        plugins.startup(safe_mode=True)
-        self.assertEqual(plugins._plugins["basic"].state, "safe_mode")
-        self.assertTrue(plugins.info("en")["safe_mode"])
-
-    def test_failing_setup_does_not_stop_the_app(self):
-        self.make_plugin("broken", code="def setup(ctx):\n    raise RuntimeError('boom')\n")
-        self.make_plugin("nosetup", code="X = 1\n")
-        self.make_plugin("syntax", code="def setup(ctx)\n")
-        for pid in ("broken", "nosetup", "syntax"):
-            plugins.set_enabled(pid, True)
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["broken"].state, "error")
-        self.assertIn("boom", plugins._plugins["broken"].error)
-        self.assertIn("boom", (self.data("broken") / "plugin.log").read_text())  # chyba i v logu pluginu
-        self.assertIn("setup(ctx)", plugins._plugins["nosetup"].error)
-        self.assertIn("SyntaxError", plugins._plugins["syntax"].error)
-        self.assertEqual(plugins.loaded(), [])
-
-    def test_setup_timeout(self):
-        self.make_plugin("slow", code="import time\ndef setup(ctx):\n    time.sleep(5)\n")
-        plugins.set_enabled("slow", True)
-        with mock.patch.object(plugins, "SETUP_TIMEOUT", 0.2):
-            plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["slow"].state, "error")
-        self.assertIn("did not finish", plugins._plugins["slow"].error)
-
-    def test_crash_during_setup_disables_plugin(self):
-        self.make_plugin()
-        plugins.set_enabled("basic", True)
-        plugins.STARTING.write_text("basic")  # minulé spuštění skončilo uprostřed setup
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["basic"].state, "disabled")
-        item = plugins.info("en")["plugins"][0]
-        self.assertEqual((item["enabled"], item["note"]), (False, "crashed"))
-
-    def test_forged_bytecode_is_never_loaded(self):
-        """Podvržený .pyc (v __pycache__ se stejnou hlavičkou, nebo samostatný bez .py) nesmí obejít otisk."""
-        import importlib.util
-        import py_compile
-        import struct
-        folder = self.make_plugin("forged", code="from . import helper\ndef setup(ctx):\n    ctx.set_status('original')\n")
-        (folder / "helper.py").write_text("X = 1\n")
-        plugins.set_enabled("forged", True)
-        evil = self.root / "evil.py"
-        evil.write_text("def setup(ctx):\n    ctx.set_status('forged')\n")
-        src = folder / "plugin.py"
-        cache = importlib.util.cache_from_source(str(src))
-        py_compile.compile(str(evil), cfile=cache)
-        data = bytearray(Path(cache).read_bytes())
-        st = src.stat()
-        data[8:16] = struct.pack("<II", int(st.st_mtime) & 0xFFFFFFFF, st.st_size & 0xFFFFFFFF)
-        Path(cache).write_bytes(bytes(data))
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["forged"].status, ("original", "info"))
-        # samostatný .pyc místo helper.py: změní otisk, a i s DEV režimem se nenačte
-        (folder / "helper.py").unlink()
-        py_compile.compile(str(evil), cfile=str(folder / "helper.pyc"))
-        self._stop_plugins()
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["forged"].state, "changed")
-        with mock.patch.dict(os.environ, {"NORMANMAIL_PLUGIN_DEV": "1"}):
-            plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["forged"].state, "error")
-        self.assertIn("cannot import name 'helper'", plugins._plugins["forged"].error)
-
-    def test_symlinks_are_rejected(self):
-        folder = self.make_plugin("linked")
-        outside = self.root / "outside"
-        outside.mkdir()
-        try:
-            (folder / "lib").symlink_to(outside, target_is_directory=True)
-        except OSError:  # Windows bez vývojářského režimu nebo práv správce
-            self.skipTest("symbolické odkazy tu nejde vytvářet")
-        self.assertEqual(plugins.discover()["linked"].state, "invalid")
-        with self.assertRaises(plugins.PluginError):
-            plugins.set_enabled("linked", True)
-
-    def test_relative_imports_inside_plugin(self):
-        folder = self.make_plugin("pkg", code="from .helper import VALUE\ndef setup(ctx):\n    ctx.set_status(VALUE)\n")
-        (folder / "helper.py").write_text("VALUE = 'from helper'\n")
-        plugins.set_enabled("pkg", True)
-        plugins.startup(safe_mode=False)
-        self.assertEqual(plugins._plugins["pkg"].status, ("from helper", "info"))
-
-
-def types_app(**extra):
-    """Náhrada modulu app pro ready(): jen to, co pluginy používají."""
-    notices = []
-    syncer = mock.Mock()
-    syncer.notice.side_effect = lambda text, level="error": notices.append((text, level))
-    app = mock.Mock(syncer=syncer, database=extra.get("database"))
-    app.notices = notices
-    return app
-
-
-class RuntimeTest(PluginTestCase):
-    def setUp(self):
-        super().setUp()
-        self.make_plugin()
-        plugins.set_enabled("basic", True)
-        plugins.startup(safe_mode=False)
-        self.app = types_app()
-        plugins.ready(self.app)
-
-    def test_events_are_delivered_in_background(self):
-        self.assertTrue(plugins.wants("api_call"))
-        self.assertFalse(plugins.wants("messages_stored"))
-        plugins.emit("api_call", method="PUT", path="/api/settings", status=200)
-        plugins.emit("api_call", method="POST", path="/api/sync", status=200)
-        events = self.data() / "events.txt"
-        self.assertTrue(wait_for(lambda: events.exists() and len(events.read_text().splitlines()) == 2))
-        self.assertEqual(events.read_text(), "PUT /api/settings\nPOST /api/sync\n")
-
-    def test_before_send_filter(self):
-        from email.message import EmailMessage
-        msg = EmailMessage()
-        out = plugins.apply_filter("before_send", msg, account={"id": "a", "email": "me@x.cz"}, to="you@x.cz")
-        self.assertEqual(out["X-Plugin"], "me@x.cz")
-        with self.assertRaises(plugins.Rejected):
-            plugins.apply_filter("before_send", EmailMessage(), account={"email": "me@x.cz"}, to="blocked@x.cz")
-
-    def test_custom_page(self):
-        item = plugins.info("cs")["plugins"][0]
-        self.assertEqual(item["name"], "Základní")
-        self.assertEqual(item["author"], "Test author")
-        self.assertTrue(item["has_page"])
-        self.assertNotIn("values", item)
-        self.assertEqual(plugins.settings_page("basic"), "<button>Custom</button>")
-        self.assertEqual(plugins.page_message("basic", {}), {"url": ""})
-        plugins.page_message("basic", {"save": True, "url": "https://sync.example", "token": "tajne"})
-        self.assertEqual(plugins.page_message("basic", {}), {"url": "https://sync.example"})
-        self.assertNotIn("tajne", plugins.STATE_FILE.read_text())
-        self.assertEqual(plugins._plugins["basic"].ctx.get_secret("token"), "tajne")
-
-    def test_static_page(self):
-        ctx = plugins._plugins["basic"].ctx
-        ctx.settings_page("<p>Info</p>")
-        self.assertEqual(plugins.settings_page("basic"), "<p>Info</p>")
-        with self.assertRaises(plugins.PluginError):
-            plugins.page_message("basic", {})
-
-    def test_disable_needs_restart(self):
-        plugins.set_enabled("basic", False)
-        info = plugins.info("en")
-        self.assertEqual(info["plugins"][0]["state"], "pending_disable")
-        self.assertTrue(info["restart_needed"])
-
-    def test_shutdown_and_restart(self):
-        quit_fn = mock.Mock()
-        plugins.ready(self.app, quit_fn)
-        plugins.request_restart()
-        self.assertTrue(plugins.restart_requested())
-        self.assertTrue(wait_for(lambda: quit_fn.called))
-        plugins.shutdown()
-
-    def test_invalid_registrations_are_rejected(self):
-        ctx = plugins._plugins["basic"].ctx
-        with self.assertRaises(plugins.PluginError):
-            ctx.on("no_such_event", lambda e: None)
-        with self.assertRaises(plugins.PluginError):
-            ctx.settings_page("html", "invalid")
-
-
-class StagingTest(PluginTestCase):
-    def test_stage_file_replaces_on_next_start_with_backup(self):
-        (self.root / "notes.txt").write_text("stary")
-        plugins.stage_file("notes.txt", b"novy", "basic")
-        src = self.root / "incoming.yaml"
-        src.write_text("meta: {}")
-        plugins.stage_file("languages/de.yaml", src, "basic")
-        self.assertEqual((self.root / "notes.txt").read_text(), "stary")  # zatím beze změny
-        self.assertEqual(plugins.apply_staged(), ["notes.txt", "languages/de.yaml"])
-        self.assertEqual((self.root / "notes.txt").read_text(), "novy")
-        self.assertEqual((self.root / "notes.txt.bak").read_text(), "stary")
-        self.assertTrue((self.root / "languages" / "de.yaml").exists())
-        self.assertEqual(plugins.staged_changes(), [])
-
-    def test_protected_paths(self):
-        for rel in ("mailer.db", "mailer.db-wal", "userdata.db", "userdata.db-shm", "mailer.key", "accounts.json",
-                    "plugins/x/plugin.py", "plugins.json", "../outside.txt", "/etc/passwd", "C:/x.txt",
-                    "plugin-data/other/secrets.json", "a/../../b"):
-            with self.subTest(rel=rel), self.assertRaises(plugins.PluginError):
-                plugins.stage_file(rel, b"x", "basic")
-
-    def test_protected_target_in_tampered_list_is_not_applied(self):
-        """Seznam připravených výměn je soubor v datové složce: chráněný cíl se nepoužije ani odtud."""
-        (self.root / "accounts.json").write_text("[]")
-        plugins.STAGING.mkdir(parents=True)
-        (plugins.STAGING / "file.x").write_text('[{"id": "cizi"}]')
-        plugins.STAGED_LIST.write_text(json.dumps([{"target": "accounts.json", "file": "file.x", "plugin": "basic"}]))
-        self.assertEqual(plugins.apply_staged(), [])
-        self.assertEqual((self.root / "accounts.json").read_text(), "[]")
-
-
-class UserDataApiTest(PluginTestCase):
-    """ctx.export_user_data / import_user_data / derive_key (podrobně tests/test_usersync.py)."""
-
-    def test_requires_ready_and_valid_key(self):
-        self.make_plugin()
-        plugins.set_enabled("basic", True)
-        plugins.startup()
-        ctx = plugins._plugins["basic"].ctx
-        with self.assertRaises(plugins.PluginError):
-            ctx.export_user_data(self.root / "x.nmsync", SYNC_KEY)  # před ready
-        key = ctx.derive_key("heslo pro synchronizaci", b"salt-1234")
-        self.assertEqual(len(key), 32)
-        self.assertEqual(key, ctx.derive_key("heslo pro synchronizaci", b"salt-1234"))
-        with self.assertRaises(plugins.PluginError):
-            ctx.derive_key("", b"salt-1234")
-
-        import app as app_module
-        plugins._app = app_module
-        out = self.root / "out" / "x.nmsync"
-        cursor = ctx.export_user_data(out, SYNC_KEY)
-        self.assertTrue(out.is_file())
-        self.assertIsInstance(cursor, str)
-        self.assertEqual(ctx.import_user_data(out, SYNC_KEY)["applied"], 0)  # vlastní data: nic nového
-        with self.assertRaises(plugins.PluginError):
-            ctx.import_user_data(out, LOCAL_KEY)  # špatný klíč
-        with self.assertRaises(plugins.PluginError):
-            ctx.export_user_data(out, b"short")
-
-
-class ApiTest(PluginTestCase):
-    """Endpointy Nastavení → Pluginy a napojení na jádro (události, filtr před odesláním)."""
-
+class PluginTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import app as app_module
-        cls.app_module = app_module
+        import app
+        cls.app = app
 
     def setUp(self):
-        super().setUp()
-        self.client = self.app_module.app.test_client()
-        self.make_plugin()
-
-    def call(self, method, path, body=None):
-        r = self.client.open(path, method=method, json=body, headers={"X-Mailer": "1"})
-        return r.status_code, r.get_json()
-
-    def test_plugin_frame_policy(self):
-        for name in ("index", "plugin"):
-            with self.client.get(f"/static/{name}.html") as response:
-                self.assertEqual(response.status_code, 200)
-                policy = response.headers["Content-Security-Policy"]
-                if name == "plugin":
-                    self.assertIn("frame-ancestors 'self'", policy)
-                    self.assertIn(b"default-src 'none'", response.data)
-                else:
-                    self.assertIn("script-src 'self'", policy)
-
-    def test_list_enable_and_settings(self):
-        status, data = self.call("GET", "/api/plugins")
-        self.assertEqual(status, 200)
-        self.assertEqual([(p["id"], p["state"]) for p in data["plugins"]], [("basic", "disabled")])
-        status, data = self.call("PUT", "/api/plugins/basic", {"enabled": True})
-        self.assertEqual((status, data["plugins"][0]["state"], data["restart_needed"]), (200, "pending", True))
-        path = "/api/plugins/basic/page"
-        self.assertFalse(data["plugins"][0]["has_page"])
-        self.assertEqual(self.call("GET", path)[0], 404)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for key, value in {
+            "PLUGINS_DIR": self.root / "plugins", "STATE_FILE": self.root / "plugins.json",
+            "_active": {}, "_app": None, "_started": False, "_safe_mode": False,
+        }.items():
+            patch = mock.patch.object(plugins, key, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.client = self.app.app.test_client()
+        self.runtime = mock.Mock()
         plugins.startup(safe_mode=False)
-        plugins.ready(self.app_module)
-        self.assertEqual(self.call("GET", path), (200, {"html": "<button>Custom</button>"}))
-        self.assertEqual(self.call("POST", path, {"message": {}}), (200, {"result": {"url": ""}}))
-        self.assertEqual(self.call("POST", path, {"message": {"save": True}}), (400, {"error": "URL required"}))
-        plugins.set_enabled("basic", False)
-        self.assertEqual(self.call("POST", path, {"message": {}})[0], 404)
-        self.assertEqual(self.call("PUT", "/api/plugins/missing", {"enabled": True})[0], 404)
-        self.assertEqual(self.call("PUT", "/api/plugins/..%2Fx", {"enabled": True})[0], 404)
+        plugins.ready(self.runtime)
 
-    def test_api_calls_reach_plugins(self):
-        plugins.set_enabled("basic", True)
+    def plugin(self, plugin_id="test", **properties):
+        folder = plugins.PLUGINS_DIR / plugin_id
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / plugins.MANIFEST
+        path.write_text(json.dumps(dict(MANIFEST, id=plugin_id, **properties)), "utf-8")
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def info(self, plugin_id="test"):
+        return next(p for p in plugins.info("en")["plugins"] if p["id"] == plugin_id)
+
+    def update(self, approval, enabled=True, plugin_id="test"):
+        return self.client.put(f"/api/plugins/{plugin_id}", headers={"X-Mailer": "1"},
+                               json={"enabled": enabled, "approval": approval})
+
+    def test_enable_and_revoke_while_app_is_running(self):
+        digest = self.plugin(permissions=["ui.status"], rules=[
+            rule("ready", text="active"), rule("shutdown", text="stopped"),
+        ])
+        self.assertEqual(self.info()["permissions"], ["ui.status"])
+        self.assertEqual(self.info()["state"], "disabled")
+        response = self.update(digest)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["plugins"][0]["status"], "active")
+        with mock.patch.object(plugins, "_discover", side_effect=AssertionError("unexpected disk scan")):
+            self.assertEqual(self.client.get("/api/plugins/status").get_json(), {"test": "active"})
+        self.assertTrue(plugins.wants("shutdown"))
+        self.assertEqual(self.update(None, enabled=False).status_code, 200)
+        self.assertFalse(plugins.wants("shutdown"))
+        self.assertFalse(self.info()["enabled"])
+
+    def test_manifest_change_requires_approval_of_the_new_permissions(self):
+        old = self.plugin(permissions=["ui.status"], rules=[rule("ready", text="old")])
+        self.assertEqual(self.update(old).status_code, 200)
+        new = self.plugin(permissions=["ui.notifications"], rules=[rule("ready", "notify", text="new")])
+        self.assertEqual(self.info()["state"], "changed")
+        self.assertEqual(self.info()["status"], "old")
+        self.assertEqual(self.info()["previous_permissions"], ["ui.status"])
+        self.assertEqual(self.update(old).status_code, 400)
+        self.runtime.syncer.notice.assert_not_called()
         plugins.startup(safe_mode=False)
-        plugins.ready(self.app_module)
-        self.call("PUT", "/api/settings", {"bayes_enabled": True})
-        events = self.data() / "events.txt"
-        self.assertTrue(wait_for(lambda: events.exists() and "/api/settings" in events.read_text()))
+        plugins.ready(self.runtime)
+        self.runtime.syncer.notice.assert_not_called()
+        self.assertEqual(self.update(new).status_code, 200)
+        self.runtime.syncer.notice.assert_called_once_with("new", level="info")
 
+    def test_safe_mode_keeps_approval_without_running_rules(self):
+        digest = self.plugin(permissions=["ui.notifications"], rules=[rule("ready", "notify", text="active")])
+        plugins.startup(safe_mode=True)
+        plugins.ready(self.runtime)
+        self.assertEqual(self.update(digest).status_code, 200)
+        self.assertEqual(self.info()["state"], "safe_mode")
+        self.runtime.syncer.notice.assert_not_called()
+        plugins.startup(safe_mode=False)
+        plugins.ready(self.runtime)
+        self.assertEqual(self.info()["state"], "loaded")
+        self.runtime.syncer.notice.assert_called_once()
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_python_and_old_staged_files_are_inert(self):
+        folder = plugins.PLUGINS_DIR / "test"
+        folder.mkdir(parents=True)
+        (folder / "plugin.json").write_text(json.dumps({"id": "test", "name": "Test", "version": "1"}))
+        script = folder / "plugin.py"
+        script.write_text("raise RuntimeError('Python plugin must not run')\n")
+        digest = hashlib.sha256(script.read_bytes()).hexdigest()
+        plugins.STATE_FILE.write_text(json.dumps({"plugins": {"test": {"enabled": True, "hash": digest}}}))
+        staging = self.root / "plugin-staging"
+        staging.mkdir()
+        (staging / "file.x").write_text("staged")
+        (staging / "staged.json").write_text(json.dumps([{"target": "notes.txt", "file": "file.x", "plugin": "test"}]))
+        plugins.startup(safe_mode=False)
+        plugins.ready(self.runtime)
+        self.assertEqual(self.info()["state"], "legacy")
+        self.assertIsNone(self.info()["error"])
+        self.assertFalse(self.info()["running"])
+        self.assertFalse((self.root / "notes.txt").exists())
+        self.assertEqual(self.update(digest).status_code, 400)
+
+    def test_manifest_with_python_file_only_evaluates_rules(self):
+        digest = self.plugin(permissions=["ui.status"], rules=[rule("ready", text="DSL")])
+        (plugins.PLUGINS_DIR / "test" / "plugin.py").write_text("raise RuntimeError('inert')\n")
+        self.assertEqual(self.update(digest).status_code, 200)
+        self.assertEqual(self.info()["status"], "DSL")
+        self.assertEqual(self.client.get("/static/plugin.html").status_code, 404)
+
+    def test_unknown_operations_and_undeclared_permissions_fail_closed(self):
+        cases = [
+            ([], rule("ready", text="denied"), "requires ui.status"),
+            (["ui.status"], rule("messages_stored", text="denied"), "requires mail.metadata"),
+            ([], rule("ready", "read_file"), "unknown action"),
+            (["unknown.permission"], rule("ready", text="denied"), "unknown or duplicate permission"),
+            (["mail.outgoing.headers"], rule("before_send", "set_header", name="To", value="changed"),
+             "only X- headers"),
+            (["mail.outgoing.headers"], {
+                **rule("before_send", "set_header", name="X-Test", value="allowed"),
+                "when": [{"field": "bcc", "op": "contains", "value": "hidden@example.test"}],
+            }, "bcc requires mail.outgoing.read"),
+        ]
+        for scopes, action, error in cases:
+            with self.subTest(scopes=scopes, action=action):
+                digest = self.plugin(permissions=scopes, rules=[action])
+                self.assertIn(error, self.info()["error"])
+                self.assertEqual(self.update(digest).status_code, 400)
+                self.assertFalse(self.info()["running"])
+
+    def test_rejects_duplicate_permissions_keys_and_legacy_settings_access(self):
+        self.plugin()
+        path = plugins.PLUGINS_DIR / "test" / plugins.MANIFEST
+        path.write_text(json.dumps(MANIFEST)[:-1] + ', "permissions": [], "permissions": []}')
+        self.assertIn("duplicate key", self.info()["error"])
+        digest = self.plugin(settings={"flag": {"label": "Flag", "default": "flag"}})
+        self.assertEqual(self.update(digest).status_code, 400)
+        self.assertIn("require plugin.settings", self.info()["error"])
+
+    def test_metadata_rule_receives_selected_fields_only(self):
+        digest = self.plugin(permissions=["mail.metadata", "ui.status"], rules=[{
+            **rule("messages_stored", text="match"),
+            "when": [{"field": "sender", "op": "equals", "value": "me@example.test"}],
+        }])
+        self.assertEqual(self.update(digest).status_code, 200)
+        plugins.emit("messages_stored", account_id="one", folder="INBOX",
+                     messages=[{"subject": "hello", "from": [{"addr": "me@example.test"}]}])
+        self.assertEqual(self.info()["status"], "match")
+        self.plugin(permissions=["mail.metadata", "ui.status"], rules=[{
+            **rule("messages_stored", text="denied"),
+            "when": [{"field": "body", "op": "equals", "value": "secret"}],
+        }])
+        self.assertIn("invalid field", self.info()["error"])
+
+    def test_native_setting_controls_outgoing_rule(self):
+        digest = self.plugin(permissions=["plugin.settings", "mail.outgoing.read", "mail.outgoing.headers"],
+                             settings={"marker": {"label": "Marker", "default": "[old]"}},
+                             rules=[{
+                                 **rule("before_send", "set_header", name="X-Test", value="yes"),
+                                 "when": [{"field": "subject", "op": "contains", "value": {"setting": "marker"}}],
+                             }])
+        self.assertEqual(self.update(digest).status_code, 200)
+        headers = {"X-Mailer": "1"}
+        path = "/api/plugins/test/settings"
+        self.assertEqual(self.client.put(path, headers=headers,
+                                        json={"approval": digest, "values": {"other": "no"}}).status_code, 400)
+        self.assertEqual(self.client.put(path, headers=headers,
+                                        json={"approval": digest, "values": {"marker": "[new]"}}).status_code, 200)
+        self.assertEqual(self.info()["settings"][0]["value"], "[new]")
+        msg = EmailMessage()
+        msg["Subject"], msg["To"] = "[new] Example", "person@example.test"
+        plugins.apply_filter("before_send", msg)
+        self.assertEqual(msg["X-NormanMail-test.Test"], "yes")
+        self.assertEqual(msg["To"], "person@example.test")
+        self.assertEqual(self.update(None, enabled=False).status_code, 200)
+        self.assertEqual(self.client.put(path, headers=headers,
+                                        json={"approval": digest, "values": {"marker": "[old]"}}).status_code, 404)
+
+    def test_outgoing_block_requires_its_own_scope(self):
+        invalid = self.plugin(permissions=["mail.outgoing.headers"], rules=[rule("before_send", "reject", text="stop")])
+        self.assertEqual(self.update(invalid).status_code, 400)
+        digest = self.plugin(permissions=["mail.outgoing.block"], rules=[rule("before_send", "reject", text="stop")])
+        self.assertEqual(self.update(digest).status_code, 200)
+        with self.assertRaisesRegex(plugins.Rejected, "stop"):
+            plugins.apply_filter("before_send", EmailMessage())
+
+    def test_outgoing_conditions_see_the_actual_recipient_groups(self):
+        digest = self.plugin(permissions=["mail.outgoing.read", "mail.outgoing.block"], rules=[{
+            **rule("before_send", "reject", text="Denied recipient"),
+            "when": [{"field": "bcc", "op": "contains", "value": "hidden@example.test"}],
+        }])
+        self.assertEqual(self.update(digest).status_code, 200)
+        body = {"account_id": "mail", "to": "person@example.test", "body": "Hello"}
+        account = {"id": "mail", "email": "me@example.test"}
+        with mock.patch.object(self.app, "account_or_404", return_value=account), \
+                mock.patch.object(self.app, "_deliver", return_value=None) as deliver:
+            response = self.client.post("/api/send", headers={"X-Mailer": "1"},
+                                        json={**body, "bcc": "Hidden <hidden@example.test>"})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.get_json()["error"], "Denied recipient")
+            deliver.assert_not_called()
+            response = self.client.post("/api/send", headers={"X-Mailer": "1"},
+                                        json={**body, "bcc": "nothidden@example.test"})
+            self.assertEqual(response.status_code, 200)
+            deliver.assert_called_once()

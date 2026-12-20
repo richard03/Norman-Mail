@@ -76,39 +76,6 @@ database.usersync.attach_store(store)
 database.usersync.on_changed = lambda: plugins.emit("user_data_changed")
 
 
-# --------------------------------------------------------------------------
-# Synchronizace uživatelských dat mezi počítači (pro pluginy, viz usersync.py)
-# --------------------------------------------------------------------------
-
-class _SyncedAccounts:
-    """Co import uživatelských dat potřebuje od aplikace kvůli účtům."""
-    store = store
-
-    @staticmethod
-    def account_saved(acc_id):
-        drop_connections(acc_id)
-
-    @staticmethod
-    def account_deleted(acc_id):
-        drop_connections(acc_id)
-        database.delete_account(acc_id)
-
-
-def export_user_data(dest, key, since=None) -> str:
-    return database.usersync.export(dest, key, store.list_public(), since=since, app_version=VERSION)
-
-
-def import_user_data(src, key) -> dict:
-    summary = database.usersync.import_(src, key, _SyncedAccounts)
-    if summary["applied"]:
-        refresh_my_addresses()
-        if "language" in summary["settings"]:
-            i18n.set_language(database.settings()["language"])
-        database.bump()
-        syncer.trigger()
-    return summary
-
-
 def start_background():
     """Spustí synchronizaci na pozadí (volá desktopová aplikace i webový režim)."""
     syncer.start()
@@ -141,10 +108,6 @@ def guard():
 def security_headers(resp):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    if request.endpoint == "static" and request.view_args["filename"] == "plugin.html":
-        # Vlastní omezení v plugin.html. Do rámce jej smí vložit jen aplikace.
-        resp.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
-        return resp
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; object-src 'none'; frame-src 'self'; "
         "img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:"
@@ -154,10 +117,10 @@ def security_headers(resp):
 
 @app.after_request
 def plugin_api_event(resp):
-    """Pluginy se dozví o každé úspěšné změně přes rozhraní (např. synchronizace nastavení mezi počítači)."""
+    """Událost přístupná přes app.activity obsahuje šablonu trasy bez konkrétních ID."""
     if request.method in ("POST", "PUT", "DELETE") and request.path.startswith("/api/") \
-            and resp.status_code < 400 and not request.path.startswith("/api/plugins"):
-        plugins.emit("api_call", method=request.method, path=request.path, status=resp.status_code)
+            and resp.status_code < 400 and not request.path.startswith("/api/plugins") and request.url_rule is not None:
+        plugins.emit("api_call", method=request.method, path=request.url_rule.rule, status=resp.status_code)
     return resp
 
 
@@ -267,11 +230,6 @@ def app_shortcut():
     return jsonify(ok=True)
 
 
-def _login_target(acc):
-    """Kam a pod jakým jménem se posílá heslo. Při změně je potřeba heslo zadat znovu."""
-    return login_target(acc)
-
-
 def _save_account(acc_id):
     data = request.get_json(force=True)
     existing = store.get(acc_id) if acc_id else None
@@ -284,7 +242,7 @@ def _save_account(acc_id):
     acc = normalize(data)
     password = "" if acc["auth"] == "oauth2" else (data.get("password") or "")
     if existing and not password:
-        if acc["auth"] != "oauth2" and _login_target(acc) != _login_target(existing):
+        if acc["auth"] != "oauth2" and login_target(acc) != login_target(existing):
             # uložené heslo se smí poslat jen tam, kam patří – na nový server nebo pro jiné jméno ho nepoužijeme
             raise ValidationError(tr("err.passwordAgain"))
         password = existing["password"]
@@ -312,10 +270,28 @@ def accounts_update(acc_id):
     return _save_account(acc_id)
 
 
+@app.put("/api/accounts/<acc_id>/password")
+def account_password(acc_id):
+    acc = account_or_404(acc_id)
+    if acc.get("auth") == "oauth2":
+        raise ValidationError(tr("err.oauthMissing"))
+    data = request.get_json(force=True)
+    password = data.get("password") if isinstance(data, dict) else None
+    if not isinstance(password, str) or not password:
+        raise ValidationError(tr("err.passwordMissing"))
+    mail.test_account({**acc, "password": password})
+    store.save(acc_id, acc, password, verified=acc)
+    drop_connections(acc_id)
+    syncer.clear_error(acc_id)
+    syncer.trigger()
+    return jsonify(ok=True)
+
+
 @app.delete("/api/accounts/<acc_id>")
 def accounts_delete(acc_id):
     drop_connections(acc_id)
     store.delete(acc_id)
+    syncer.clear_error(acc_id)
     database.delete_account(acc_id)
     plugins.emit("accounts_changed", action="deleted", account_id=acc_id)
     return jsonify(ok=True)
@@ -364,11 +340,6 @@ class OAuthListener:
         srv.shutdown()
         srv.server_close()
 
-    @property
-    def running(self):
-        return self._srv is not None
-
-
 oauth_listener = OAuthListener()
 
 
@@ -395,10 +366,14 @@ def google_config_save():
 def oauth_start():
     data = request.get_json(force=True)
     acc_id = data.get("account_id") or None
-    if acc_id:
-        account_or_404(acc_id)
+    existing = account_or_404(acc_id) if acc_id else None
+    reauth = data.get("reauth") is True
+    if reauth and (not existing or existing.get("auth") != "oauth2"):
+        raise ValidationError(tr("err.accountChanged"))
     meta = {k: str(data.get(k) or "").strip() for k in ("name", "display_name", "email")}
-    url, state = google_oauth.start(redirect_uri(), {**meta, "target_id": acc_id})
+    if reauth:
+        meta["email"] = existing["email"]
+    url, state = google_oauth.start(redirect_uri(), {**meta, "target_id": acc_id, "reauth": reauth})
     return jsonify(url=url, state=state)
 
 
@@ -421,14 +396,14 @@ def callback_page(ok, text):
     title, color = (tr("oauth.pageOk"), "#059669") if ok else (tr("oauth.pageFailed"), "#c62828")
     html = CALLBACK_PAGE.format(title=escape(title), color=color, text=escape(text), lang=escape(i18n.current()),
                                 page_title=escape(tr("oauth.pageTitle")))
-    return html, 200, {"Content-Type": "text/html; charset=utf-8"}
+    return html, 200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}
 
 
 @app.get("/oauth/callback")
 def oauth_callback():
     state = request.args.get("state")
-    entry = google_oauth.get_pending(state)
-    if not entry or entry["status"] != "pending":
+    entry = google_oauth.claim(state)
+    if not entry:
         return callback_page(False, tr("oauth.invalidRequest"))
     if request.args.get("error") or not request.args.get("code"):
         google_oauth.finish(state, error=tr("oauth.cancelled"))
@@ -438,7 +413,9 @@ def oauth_callback():
         email_addr = tok["email"]
         if entry["target_id"]:
             existing = store.get(entry["target_id"])
-            if existing and existing["email"].lower() != email_addr.lower():
+            if not existing:
+                raise google_oauth.OAuthError(tr("err.accountMissing"))
+            if existing["email"].lower() != email_addr.lower():
                 raise google_oauth.OAuthError(
                     tr("oauth.wrongAccount", email=email_addr, expected=existing["email"]))
         else:
@@ -450,12 +427,16 @@ def oauth_callback():
             "name": entry["name"] or existing.get("name") or email_addr,
             "display_name": entry["display_name"] or existing.get("display_name") or "",
         })
+        reauth = entry.get("reauth")
+        if reauth and (existing.get("auth") != "oauth2" or login_target(existing) != login_target(acc)):
+            raise google_oauth.OAuthError(tr("err.accountChanged"))
         test_id = "oauth-" + state[:8]
         google_oauth.seed(test_id, tok["access_token"], tok["expires_in"], tok["refresh_token"])
         mail.test_account({**acc, "id": test_id, "password": tok["refresh_token"]})
-        new_id = store.save(existing.get("id"), acc, tok["refresh_token"])
+        new_id = store.save(existing.get("id"), acc, tok["refresh_token"], verified=existing if reauth else None)
         google_oauth.seed(new_id, tok["access_token"], tok["expires_in"], tok["refresh_token"])
         drop_connections(new_id)
+        syncer.clear_error(new_id)
         refresh_my_addresses()
         syncer.trigger()
         google_oauth.finish(state, account_id=new_id)
@@ -521,11 +502,14 @@ def messages(acc_id):
     acc = account_or_404(acc_id)
     page = max(0, request.args.get("page", 0, type=int))
     folder = folder_arg()
-    syncer.ensure_synced(acc, folder)
+    try:
+        syncer.ensure_synced(acc, folder)
+    except mail.AUTH_ERRORS:
+        pass  # ponechá dostupnou lokální poštu a nabídne opětovné přihlášení
     offset, limit = list_window(PAGE_SIZE)
     version = database.version  # verze dat, ze které seznam vzniká (UI podle ní pozná, že je zastaralý)
     return jsonify(**database.list_messages([acc_id], folder, page, limit, offset=offset, unread=unread_arg(),
-                                            search=query_arg()), version=version)
+                                            search=query_arg()), version=version, auth_errors=syncer.authentication_errors())
 
 
 @app.get("/api/unified")
@@ -537,7 +521,7 @@ def unified():
         abort(400, tr("err.unknownView"))
     accounts = store.all()
     if not accounts:
-        return jsonify(messages=[], has_more=False, errors=[])
+        return jsonify(messages=[], has_more=False, errors=[], auth_errors={})
     errors = []
 
     # účty, které ještě nikdy nebyly synchronizovány, stáhneme hned (paralelně)
@@ -546,20 +530,24 @@ def unified():
         for acc, fut in [(a, ex.submit(syncer.ensure_synced, a)) for a in fresh]:
             try:
                 fut.result()
+            except mail.AUTH_ERRORS:
+                continue  # tyto chyby mají vlastní tlačítko pro konkrétní účet
             except Exception as e:
                 errors.append(f"{acc['name']}: {mail.friendly_error(e)}")
     # účty, kde jen vypadlo spojení, jednou větou (připojí se samy); skutečné chyby po jednom
     offline = [a["name"] for a in accounts if a["id"] in syncer.offline and a not in fresh]
     if offline:
         errors.append(tr("err.accountsOffline", count=len(offline), accounts=_join_names(offline)))
+    auth_errors = syncer.authentication_errors()
     for acc in accounts:
-        if acc["id"] in syncer.errors and acc["id"] not in syncer.offline and acc not in fresh:
+        if acc["id"] in syncer.errors and acc["id"] not in syncer.offline and acc["id"] not in auth_errors and acc not in fresh:
             errors.append(tr("err.showingCached", account=acc["name"], error=syncer.errors[acc["id"]]))
     offset, limit = list_window(UNIFIED_PAGE_SIZE)
     version = database.version
     res = database.list_messages([a["id"] for a in accounts], "INBOX", page, limit, view, offset=offset,
                                  unread=unread_arg(), search=query_arg())
-    return jsonify(messages=res["messages"], has_more=res["has_more"], errors=errors, version=version)
+    return jsonify(messages=res["messages"], has_more=res["has_more"], errors=errors, auth_errors=auth_errors,
+                   version=version)
 
 
 def _join_names(names):
@@ -1416,7 +1404,7 @@ def settings_put():
     database.bump()  # např. vypnutý filtr podobnosti vrátí zprávy na jejich místo
     i18n.set_language(result["language"])
     syncer.trigger()  # případný úklid podle nového nastavení hned
-    plugins.emit("settings_changed", changes=changes, settings=result)
+    plugins.emit("settings_changed", keys=changes.keys() & result.keys())
     return jsonify(result)
 
 
@@ -1536,43 +1524,32 @@ def plugins_list():
     return jsonify(plugins.info(i18n.current()))
 
 
+@app.get("/api/plugins/status")
+def plugins_status():
+    return jsonify(plugins.statuses())
+
+
 @app.put("/api/plugins/<plugin_id>")
 def plugin_update(plugin_id):
-    """{enabled: bool} – projeví se po restartu."""
     data = request.get_json(force=True) or {}
-    if "enabled" in data:
-        _plugin_call(plugins.set_enabled, plugin_id, bool(data["enabled"]))
+    if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+        abort(400)
+    _plugin_call(plugins.set_enabled, plugin_id, data["enabled"], data.get("approval"))
     return plugins_list()
 
 
-@app.get("/api/plugins/<plugin_id>/page")
-def plugin_page(plugin_id):
-    return jsonify(html=_plugin_call(plugins.settings_page, plugin_id))
-
-
-@app.post("/api/plugins/<plugin_id>/page")
-def plugin_message(plugin_id):
-    try:
-        message = request.get_json(force=True)
-        if not isinstance(message, dict) or "message" not in message:
-            abort(400)
-        return jsonify(result=_plugin_call(plugins.page_message, plugin_id, message["message"]))
-    except plugins.Rejected as e:
-        raise ValidationError(str(e))
+@app.put("/api/plugins/<plugin_id>/settings")
+def plugin_settings(plugin_id):
+    data = request.get_json(force=True)
+    if not isinstance(data, dict):
+        abort(400)
+    _plugin_call(plugins.update_settings, plugin_id, data.get("approval"), data.get("values"))
+    return plugins_list()
 
 
 @app.post("/api/plugins/folder")
 def plugins_open_folder():
     return _open_folder(plugins.PLUGINS_DIR)
-
-
-@app.post("/api/plugins/restart")
-def plugins_restart():
-    """Zavře okno a spustí aplikaci znovu (main.py), aby se změny pluginů projevily."""
-    if not EMBEDDED or QUIT is None:
-        return jsonify(error=tr("error.desktopOnly")), 400
-    plugins.request_restart()
-    return jsonify(ok=True)
 
 
 def _category_or_404(category):
@@ -1701,7 +1678,8 @@ def sync_status():
     return jsonify(version=database.version, unread=database.unread_counts(), views=database.view_unread(),
                    folders=database.folder_unread(), trash=database.trash_total(a["id"] for a in store.all()),
                    spam=database.role_count("junk", [a["id"] for a in store.all()], unread=True),
-                   errors=syncer.errors, notices=syncer.notices, update=_update_brief(),
+                   errors=syncer.errors, auth_errors=syncer.authentication_errors(), notices=syncer.notices,
+                   update=_update_brief(),
                    i18n=langupdate.generation, db_reset=_take_db_reset())
 
 
@@ -2026,7 +2004,9 @@ def send():
     data = request.get_json(force=True)
     acc = account_or_404(data.get("account_id"))
     to, cc, bcc = (str(data.get(k) or "").strip() for k in ("to", "cc", "bcc"))
-    recipients = mail.parse_recipients(to=to, cc=cc, bcc=bcc)  # validace ještě před načítáním příloh
+    recipient_groups = {key: mail.parse_recipients(**{key: value})
+                        for key, value in (("to", to), ("cc", cc), ("bcc", bcc))}
+    recipients = list(dict.fromkeys(address for group in recipient_groups.values() for address in group))
     to, cc = (v.strip().strip(",;").replace(";", ",") for v in (to, cc))
 
     attachments = []
@@ -2045,9 +2025,8 @@ def send():
 
     msg = mail.build_message(acc, to, cc, str(data.get("subject") or ""), str(data.get("body") or ""),
                              data.get("in_reply_to") or None, data.get("references") or None, attachments)
-    try:  # pluginy smí zprávu upravit (hlavičky, text, přílohy), nebo odeslání odmítnout
-        msg = plugins.apply_filter("before_send", msg, account={k: acc.get(k) for k in ("id", "name", "email")},
-                                   to=to, cc=cc, bcc=bcc)
+    try:
+        msg = plugins.apply_filter("before_send", msg, account_email=acc.get("email"), **recipient_groups)
     except plugins.Rejected as e:
         raise mail.MailError(str(e))
     job = lambda: _deliver(acc, msg, recipients, (to, cc, bcc))

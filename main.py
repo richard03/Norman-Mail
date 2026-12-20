@@ -44,15 +44,15 @@ from store import DATA_DIR  # noqa: E402
 APP_NAME = "Norman Mail"
 MACOS = sys.platform == "darwin"
 
-# certifikáty pro TLS ještě před prvním spojením (pluginy v setup, aktualizace, pošta) – viz macos.py
+# certifikáty pro TLS ještě před prvním spojením (aktualizace, pošta) – viz macos.py
 macos.ensure_ca_certificates(DATA_DIR)
 
 
 def ensure_single_instance():
     """Pro jedna data smí běžet jen jedna instance. Musí proběhnout před importem app, který otevírá
     databázi. Druhé spuštění jen ukáže okno běžící instance a skončí."""
-    # restart po aktualizaci nebo kvůli pluginům: předchozí instance ještě chvíli končí, počkáme na ni
-    restarted = {"--after-update", "--restart"} & set(sys.argv[1:])
+    # Po aktualizaci předchozí instance ještě chvíli končí, počkáme na ni.
+    restarted = "--after-update" in sys.argv[1:]
     locked = instance.wait_and_acquire(DATA_DIR, timeout=60) if restarted else instance.acquire(DATA_DIR)
     if not locked:
         instance.activate_existing(APP_NAME, DATA_DIR)
@@ -61,7 +61,6 @@ def ensure_single_instance():
 
 if __name__ == "__main__":
     ensure_single_instance()
-    # pluginy (docs/plugins.md): setup a výměna připravených souborů ještě před otevřením databáze (import app)
     plugins.startup()
 
 import webview  # noqa: E402  (až po odblokování knihoven)
@@ -151,8 +150,8 @@ def navigation_allowed(uri: str) -> bool:
 
 
 def frame_navigation_allowed(uri: str) -> bool:
-    """Vedle vložených zpráv povolíme jen místní rámec nastavení pluginu."""
-    return uri in ("about:srcdoc", "about:blank", APP_PREFIX + "plugin.html")
+    """Cíle rámců s vykreslenými zprávami."""
+    return uri in ("about:srcdoc", "about:blank")
 
 
 def _guard(check):
@@ -433,24 +432,6 @@ def require_webview2() -> bool:
     return False
 
 
-def relaunch_self():
-    """Spustí aplikaci znovu (restart z Nastavení → Pluginy nebo na žádost pluginu) – po zavření okna."""
-    import subprocess
-    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")  # nová instance si rozbalí vlastní soubory
-    env.pop("NORMANMAIL_SAFE_MODE", None)
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    if getattr(sys, "frozen", False):
-        bundle = macos.bundle_path() if MACOS else None
-        cmd = ["open", "-n", str(bundle), "--args", "--restart"] if bundle else [sys.executable, "--restart"]
-    else:
-        cmd = [sys.executable, str(Path(__file__).resolve()), "--restart"]
-    try:
-        subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError as e:
-        print("Aplikaci nejde znovu spustit:", e)
-
-
 def main():
     if not require_webview2():
         return
@@ -476,21 +457,22 @@ def main():
                                    min_size=(960, 600), text_select=True)
     api._window = window
     server_app.QUIT = (lambda: macos.close_window(window.native)) if MACOS else window.destroy
-    plugins.ready(server_app, server_app.QUIT)  # před synchronizací: pluginy už uvidí její první cyklus
+    plugins.ready(server_app)  # před synchronizací: pluginy už uvidí její první cyklus
     server_app.start_background()
     window.events.before_show += restore_window  # obě události běží synchronně ve vlákně okna
     window.events.closing += save_window
-    icon = resource("assets/mailer-256.png" if MACOS else "assets/mailer.ico")
+    # Dock i Finder mají použít stejnou ikonu z balíčku.
+    bundle = macos.bundle_path() if MACOS else None
+    icon = (str(bundle / "Contents" / "Resources" / "mailer.icns") if bundle
+            else resource("assets/mailer.icns" if MACOS else "assets/mailer.ico"))
     window.events.shown += lambda: pin_identity(window)
     window.events.shown += updater.cleanup  # nová verze naběhla: stará (.old) už není potřeba
     webview.start(icon=icon if os.path.exists(icon) else None, private_mode=False,
                   storage_path=str(DATA_DIR / "webview"))
     server_app.flush_pending_sends()  # okno zavřené během odpočtu odloženého odeslání: zprávu přesto odeslat
-    plugins.shutdown()         # např. odeslání dat pluginem pro synchronizaci (databáze je ještě otevřená)
+    plugins.shutdown()
     updater.install_on_exit()  # stažená aktualizace se použije při příštím spuštění
     updater.relaunch()         # „Restartovat a aktualizovat“: spustit novou verzi
-    if plugins.restart_requested() and not updater.restart_pending():
-        relaunch_self()        # restart kvůli pluginům (nová verze by se spustila i tak)
 
 
 if __name__ == "__main__":
