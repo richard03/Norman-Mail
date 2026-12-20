@@ -162,14 +162,14 @@ class StartupTest(PluginTestCase):
     def test_changed_files_need_new_approval(self):
         folder = self.make_plugin()
         plugins.set_enabled("basic", True)
-        (folder / "plugin.py").write_text(BASIC + "\n# změna\n")
+        (folder / "plugin.py").write_text(BASIC + "\n# změna\n", "utf-8")
         plugins.startup(safe_mode=False)
         self.assertEqual(plugins._plugins["basic"].state, "changed")
         self.assertFalse((self.data() / "setup.json").exists())
         plugins.set_enabled("basic", True)  # „Povolit novou verzi“
         self.assertEqual(plugins.info("en")["plugins"][0]["state"], "pending")
         with mock.patch.dict(os.environ, {"NORMANMAIL_PLUGIN_DEV": "1"}):
-            (folder / "plugin.py").write_text(BASIC + "\n# další změna\n")
+            (folder / "plugin.py").write_text(BASIC + "\n# další změna\n", "utf-8")
             plugins.startup(safe_mode=False)
         self.assertEqual(plugins._plugins["basic"].state, "loaded")
 
