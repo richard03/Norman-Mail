@@ -3225,7 +3225,7 @@ const SETTINGS_INFO = { todo: 'view.todo', important: 'view.important', fyi: 'vi
 const SETTINGS_FOLDERS = [...UNIFIED_VIEWS.map(([key, label]) => [key, label]),
                           ['archive', 'view.archive', ARCHIVE_ICON], ['sent', 'view.sent', SENT_ICON], ['spam', 'view.spam', SPAM_ICON], ['trash', 'view.trash', TRASH_ICON]];
 const settingsGroupOf = section => section === 'app' ? 'app' : section === 'account' ? 'accounts'
-  : section === 'none' ? settingsGroup : 'folders';
+  : section === 'plugins' || section === 'plugin' ? 'plugins' : section === 'none' ? settingsGroup : 'folders';
 
 /** Zobrazí obrazovku Nastavení (prostřední sloupec), u položek se skupinou i druhý sloupec, a pravidla. */
 function showSettingsSection(section, group = settingsGroupOf(section)) {
@@ -3249,8 +3249,10 @@ function showSettingsSection(section, group = settingsGroupOf(section)) {
   const body = dlg.querySelector('.settings-body');
   body.classList.toggle('no-rules', !hasRules);
   body.classList.toggle('no-list', group === 'app');
+  body.classList.toggle('wide-main', section === 'plugins');  // přehled pluginů: přes celou šířku jako O aplikaci
   renderSettingsList();
   if (section === 'app') renderAppInfo();
+  if (group === 'plugins') renderPlugins(true); else clearTimeout(pluginTimer);
 }
 
 /** Nastavení → O aplikaci: verze, portable režim, zástupci. */
@@ -3416,11 +3418,155 @@ $('#appShortcuts').addEventListener('click', async e => {
   finally { b.disabled = false; }
 });
 
+// ------------------------------------------------------------------ Nastavení → Pluginy (plugins.py, docs/plugins.md)
+
+// Plugin si popisuje nastavení a tlačítka v manifestu; rozhraní je vykreslí samo (kód pluginu do stránky nesmí).
+let pluginsInfo = null, settingsPlugin = null, pluginTimer = null, pluginFormFor = null;
+const PLUGIN_DOT = { loaded: 'ok', error: 'bad', changed: 'bad', invalid: 'bad', incompatible: 'bad',
+                     pending: 'wait', pending_disable: 'wait' };
+const pluginById = id => pluginsInfo?.plugins.find(p => p.id === id);
+
+/** Načte stav pluginů a překreslí seznam a obrazovku. full = i formulář nastavení (jinak jen stav,
+ *  aby pravidelné obnovení nepřepsalo rozepsané hodnoty). */
+async function renderPlugins(full = false) {
+  clearTimeout(pluginTimer);
+  try { pluginsInfo = await api('/api/plugins'); } catch (err) { toast(err.message, true); return; }
+  if (settingsGroup !== 'plugins' || !$('#settingsDialog').open) return;
+  if (settingsSection === 'plugin' && !pluginById(settingsPlugin)) return showSettingsSection('plugins');
+  renderSettingsList();
+  const info = pluginsInfo;
+  $('#pluginsFolder').textContent = info.folder;
+  $('#pluginsEmpty').hidden = info.plugins.length > 0;
+  $('#pluginsSafeMode').hidden = !info.safe_mode;
+  $('#settingsDialog').querySelectorAll('.plugin-restart').forEach(el => { el.hidden = !info.restart_needed; });
+  const staged = $('#settingsDialog .plugin-staged');
+  staged.hidden = !info.staged.length;
+  staged.textContent = info.staged.length ? t('plugins.staged', { files: info.staged.join(', ') }) : '';
+  if (settingsSection === 'plugin') renderPlugin(pluginById(settingsPlugin), full || pluginFormFor !== settingsPlugin);
+  pluginTimer = setTimeout(renderPlugins, 3000);  // stav pluginu (např. průběh synchronizace)
+}
+
+function renderPlugin(p, full) {
+  $('#pluginName').textContent = p.name;
+  $('#pluginVersion').textContent = p.version ? t('plugins.version', { version: p.version }) : '';
+  const meta = $('#pluginMeta');
+  meta.textContent = p.author ? t('plugins.by', { author: p.author }) : '';
+  if (/^https?:\/\//i.test(p.homepage)) {
+    if (p.author) meta.append(' · ');
+    const a = document.createElement('a');
+    Object.assign(a, { href: p.homepage, target: '_blank', rel: 'noopener', textContent: t('plugins.homepage') });
+    meta.append(a);
+  }
+  $('#pluginDescription').textContent = p.description;
+  const state = $('#pluginState');
+  state.textContent = t(`plugins.state.${p.state}`);
+  state.className = 'note' + (PLUGIN_DOT[p.state] === 'bad' ? ' bad' : p.state === 'loaded' ? ' ok' : '');
+  $('#pluginNote').hidden = !(p.note === 'crashed' && !p.enabled);
+  $('#pluginError').hidden = !p.error;
+  $('#pluginError').textContent = p.error ? t('plugins.error', { error: p.error }) : '';
+  const st = $('#pluginStatus');
+  st.hidden = !p.status;
+  st.textContent = p.status?.text || '';
+  st.className = 'note' + (p.status?.level === 'error' ? ' bad' : p.status?.level === 'ok' ? ' ok' : '');
+  const canEnable = !['invalid', 'removed'].includes(p.state);
+  $('#pluginEnabled').checked = p.enabled;
+  $('#pluginEnabled').disabled = !canEnable;
+  $('#pluginReenable').hidden = p.state !== 'changed';
+  const actions = $('#pluginActions');
+  actions.hidden = !p.actions.length;
+  actions.innerHTML = p.actions.map(a =>
+    `<button type="button" class="btn" data-plugin-action="${esc(a.id)}">${esc(a.label)}</button>`).join('');
+  if (!full) return;
+  $('#pluginConfirm').hidden = true;
+  pluginFormFor = p.id;
+  const form = $('#pluginForm');
+  form.hidden = !p.fields.length || !canEnable;
+  $('#pluginFields').innerHTML = p.fields.map(f => {
+    const v = p.values[f.key], name = esc(f.key), help = f.help ? `<p class="note">${esc(f.help)}</p>` : '';
+    const attrs = ['min', 'max', 'step'].filter(k => k in f).map(k => ` ${k}="${esc(f[k])}"`).join('')
+      + (f.placeholder ? ` placeholder="${esc(f.placeholder)}"` : '');
+    if (f.type === 'checkbox')
+      return `<label class="option"><input type="checkbox" name="${name}"${v ? ' checked' : ''}> <span>${esc(f.label)}</span></label>${help}`;
+    let input;
+    if (f.type === 'select')
+      input = `<select name="${name}">${f.options.map(o =>
+        `<option value="${esc(o.value)}"${o.value === v ? ' selected' : ''}>${esc(o.label)}</option>`).join('')}</select>`;
+    else if (f.type === 'password')
+      input = `<input type="password" name="${name}" autocomplete="new-password" placeholder="${
+        esc(p.secrets[f.key] ? t('plugins.secretSaved') : f.placeholder || '')}">`;
+    else input = `<input type="${f.type === 'number' ? 'number' : 'text'}" name="${name}" value="${esc(v ?? '')}"${attrs}>`;
+    return `<label><span>${esc(f.label)}</span>${input}</label>${help}`;
+  }).join('');
+}
+
+async function setPluginEnabled(enabled) {
+  try {
+    pluginsInfo = await api('/api/plugins/' + enc(settingsPlugin), { method: 'PUT', body: { enabled } });
+  } catch (err) { toast(err.message, true); }
+  $('#pluginConfirm').hidden = true;
+  renderPlugins();
+}
+
+$('#pluginEnabled').addEventListener('change', e => {
+  const p = pluginById(settingsPlugin);
+  if (!p) return;
+  if (!e.target.checked) return setPluginEnabled(false);
+  e.target.checked = false;  // povolit až po potvrzení
+  $('#pluginConfirmText').textContent = t('plugins.confirmEnable', { name: p.name });
+  $('#pluginConfirm').hidden = false;
+});
+$('#pluginReenable').addEventListener('click', () => {
+  const p = pluginById(settingsPlugin);
+  if (!p) return;
+  $('#pluginConfirmText').textContent = t('plugins.confirmEnable', { name: p.name });
+  $('#pluginConfirm').hidden = false;
+});
+$('#pluginConfirmYes').addEventListener('click', () => setPluginEnabled(true));
+$('#pluginConfirmNo').addEventListener('click', () => { $('#pluginConfirm').hidden = true; renderPlugins(); });
+$('#pluginForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const p = pluginById(settingsPlugin);
+  if (!p) return;
+  const form = e.currentTarget, values = {};
+  for (const f of p.fields) {
+    const el = form.elements[f.key];
+    if (!el) continue;
+    values[f.key] = f.type === 'checkbox' ? el.checked : el.value;
+  }
+  try {
+    pluginsInfo = await api('/api/plugins/' + enc(p.id) + '/settings', { method: 'PUT', body: { values } });
+    toast(t('plugins.saved'));
+    renderPlugins(true);
+  } catch (err) { toast(err.message, true); }
+});
+$('#pluginActions').addEventListener('click', async e => {
+  const b = e.target.closest('[data-plugin-action]');
+  if (!b) return;
+  b.disabled = true;
+  try {
+    await api(`/api/plugins/${enc(settingsPlugin)}/actions/${enc(b.dataset.pluginAction)}`, { method: 'POST' });
+    toast(t('plugins.actionStarted'));
+  } catch (err) { toast(err.message, true); }
+  finally { setTimeout(() => { b.disabled = false; }, 1000); }
+});
+$('#pluginsOpenFolder').addEventListener('click', async () => {
+  try { await api('/api/plugins/folder', { method: 'POST' }); } catch (err) { toast(err.message, true); }
+});
+$('#settingsDialog').addEventListener('click', async e => {
+  if (!e.target.closest('[data-plugin-restart]')) return;
+  if (state.composeWins?.length) return toast(t('update.closeCompose'), true);
+  try {
+    await api('/api/plugins/restart', { method: 'POST' });
+    toast(t('plugins.restarting'));
+  } catch (err) { toast(err.message, true); }
+});
+
 /** Druhý sloupec Nastavení: všechny složky (pohledy i uživatelské), nebo účty. Plus zvýraznění. */
 function renderSettingsList() {
   const list = $('#settingsList');
   const active = (sec, id) => sec === settingsSection
-    && (sec === 'folder' ? id === state.editingFolder : sec === 'account' ? id === settingsAccount : true) ? 'active' : '';
+    && (sec === 'folder' ? id === state.editingFolder : sec === 'account' ? id === settingsAccount
+      : sec === 'plugin' ? id === settingsPlugin : true) ? 'active' : '';
   if (settingsGroup === 'folders') {
     // stejné pořadí a separátory jako v levém panelu
     const item = ([key, label, icon]) =>
@@ -3444,6 +3590,11 @@ function renderSettingsList() {
         <span class="dot" style="background:${accColor(a.id)}"></span><span class="label">${esc(a.name || a.email)}</span></button>`
     ).join('') + `<button type="button" data-section="account" class="add-item ${active('account', null)}">
         <span class="label">${esc(t('sidebar.addAccount'))}</span></button>`;
+  } else if (settingsGroup === 'plugins') {
+    list.innerHTML = (pluginsInfo?.plugins || []).map(p =>
+      `<button type="button" data-section="plugin" data-plugin-id="${esc(p.id)}" title="${esc(p.id)}" class="${active('plugin', p.id)}">
+        <span class="dot plugin-dot ${PLUGIN_DOT[p.state] || ''}"></span><span class="label">${esc(p.name)}</span></button>`
+    ).join('');
   } else list.innerHTML = '';
   $('#settingsDialog').querySelectorAll('.settings-nav [data-group]').forEach(b =>
     b.classList.toggle('active', b.dataset.group === settingsGroup));
@@ -3467,14 +3618,18 @@ async function openSettings(section = settingsSection, id = section === 'account
 
 $('#settingsDialog .settings-body').addEventListener('click', e => {
   const g = e.target.closest('.settings-nav [data-group]');
-  if (g) return showSettingsSection(g.dataset.group === 'app' ? 'app' : 'none', g.dataset.group);
+  if (g) return showSettingsSection(['app', 'plugins'].includes(g.dataset.group) ? g.dataset.group : 'none', g.dataset.group);
   const b = e.target.closest('.settings-list [data-section]');
   if (!b) return;
+  if (b.dataset.section === 'plugin') {
+    settingsPlugin = b.dataset.pluginId;
+    return showSettingsSection('plugin');
+  }
   if (b.dataset.section === 'folder') return openFolderDialog(+b.dataset.folderId);
   if (b.dataset.section === 'account') return openAccountSettings(b.dataset.accId);
   showSettingsSection(b.dataset.section);
 });
-$('#settingsDialog').addEventListener('close', () => leaveAccountSettings());
+$('#settingsDialog').addEventListener('close', () => { leaveAccountSettings(); clearTimeout(pluginTimer); });
 // klik mimo dialog (na ztmavené pozadí) nastavení zavře
 $('#settingsDialog').addEventListener('click', e => {
   if (e.target === e.currentTarget) e.currentTarget.close();
@@ -3850,7 +4005,7 @@ async function pollSync() {
   if (st.db_reset) toast(st.db_reset, true);
   const notices = st.notices || [];
   const newest = notices.length ? notices[notices.length - 1][0] : 0;
-  if (lastNoticeId !== null) notices.filter(([id]) => id > lastNoticeId).forEach(([, text]) => toast(text, true));
+  if (lastNoticeId !== null) notices.filter(([id]) => id > lastNoticeId).forEach(([, text, level]) => toast(text, level !== 'info'));
   lastNoticeId = Math.max(lastNoticeId ?? 0, newest);
   // Seznam vznikl z určité verze databáze; pokud se od té doby změnila, načteme ho znovu.
   // Hlášky nad seznamem (účet offline, chyba přihlášení) jsou ze stejných chyb – po jejich změně (třeba po

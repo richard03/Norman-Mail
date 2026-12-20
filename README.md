@@ -142,6 +142,15 @@ Nastavení účtů je uložené v `%APPDATA%\NormanMail\` (instalace z doby do v
 - Přílohy se nikdy neotevírají v rámci aplikace. Při otevření se kopie uloží do dočasné složky (`%TEMP%\NormanMail\open`, starší kopie se smažou při dalším spuštění) se značkou „staženo z internetu“ (Mark of the Web), takže Office dokument otevře v chráněném zobrazení. Spustitelné soubory a dokumenty s makry (`.exe`, `.js`, `.lnk`, `.docm`…) jsou označené ⚠ a aplikace je sama neotevře. Jdou jen stáhnout.
 - Aktualizace jsou podepsané (Ed25519, `ed25519.py` podle RFC 8032). Veřejný klíč je zabudovaný v aplikaci, soukromý má jen vývojář, takže ani převzatý účet na GitHubu nemůže uživatelům podstrčit cizí program. Stažený exe musí sedět na velikost a SHA-256 z podepsaného `latest.json`, a aplikace nikdy nepřejde na starší verzi.
 
+## Pluginy
+
+Pluginy přidávají aplikaci nové funkce nebo mění její chování, například synchronizují nastavení a databázi mezi více počítači. Nejsou součástí aplikace ani tohoto repozitáře. Fungují stejně ve verzi pro Windows i pro macOS.
+
+- **Instalace:** složku pluginu (se soubory `plugin.json` a `plugin.py`) zkopírujte do podsložky `plugins` datové složky (**Nastavení → Pluginy → Otevřít složku s pluginy**), v Nastavení → Pluginy ji povolte a restartujte aplikaci. Pluginy se načítají jen při spuštění.
+- **Bezpečnost:** povolený plugin běží se stejnými právy jako aplikace, tedy s přístupem k poště, heslům a souborům. Proto se žádný plugin nespustí sám. Aplikace si při povolení uloží otisk jeho souborů, a když se soubory změní, plugin se nenačte, dokud novou verzi znovu nepovolíte. Do rozhraní se kód pluginu nedostane: formulář nastavení a tlačítka pluginu aplikace vykreslí sama podle manifestu.
+- **Nouzový režim:** `NormanMail.exe --safe-mode` (macOS `open -a NormanMail --args --safe-mode`, nebo proměnná `NORMANMAIL_SAFE_MODE=1`) spustí aplikaci bez pluginů. Plugin, během jehož spouštění aplikace minule skončila, se vypne sám.
+- **Pro autory pluginů:** manifest, životní cyklus, rozhraní `ctx`, události, filtry, export a import databáze, výměna souborů při spuštění a doporučený postup pro synchronizaci mezi počítači popisuje [docs/plugins.md](docs/plugins.md).
+
 ## Gmail – přihlášení přes Google (OAuth)
 
 Gmail se připojí bez hesla tlačítkem **Přihlásit přes Google**: v prohlížeči se přihlásíte ke svému účtu Google a povolíte aplikaci Norman Mail přístup k poště. Adresa i servery se vyplní samy. Norman Mail zatím není u Googlu ověřený, takže Google při přihlášení upozorní na neověřenou aplikaci. Stačí rozbalit pokročilé možnosti a pokračovat do aplikace Norman Mail. Obnovovací token se uloží do Správce pověření Windows, krátkodobé přístupové tokeny si aplikace obnovuje sama.
@@ -206,6 +215,7 @@ about.text: |
 | `tools/release.py` | Vydání nové verze (sestavení, podepsaný `latest.json`, GitHub release) |
 | `tools/make_icon.py` | Z předlohy `assets/mailer-256.png` vygeneruje `assets/mailer.ico`, logo 120×120 a ikony webu `site/` (potřebuje Pillow) |
 | `tools/i18n_add.py` | Pomocník pro přidání textů do obou vestavěných katalogů |
+| `plugins.py`, `docs/plugins.md` | Pluginy: načtení, rozhraní pro pluginy (`ctx`), události a filtry, Nastavení → Pluginy; dokumentace pro autory pluginů |
 | `db.py` | Lokální databáze metadat (SQLite) |
 | `sync.py` | Synchronizace se servery na pozadí, probouzení odložených zpráv |
 | `bayes.py` | Bayesovský filtr: spam, doručená pošta, Nedůležité, Notifikace a složky v jednom modelu |

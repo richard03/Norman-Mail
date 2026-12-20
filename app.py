@@ -27,6 +27,7 @@ import langupdate
 import layout
 import macos
 import mail
+import plugins
 import sync
 import taskbar
 import updater
@@ -109,6 +110,15 @@ def security_headers(resp):
         "default-src 'self'; script-src 'self'; object-src 'none'; frame-src 'self'; "
         "img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:"
     )
+    return resp
+
+
+@app.after_request
+def plugin_api_event(resp):
+    """Pluginy se dozví o každé úspěšné změně přes rozhraní (např. synchronizace nastavení mezi počítači)."""
+    if request.method in ("POST", "PUT", "DELETE") and request.path.startswith("/api/") \
+            and resp.status_code < 400 and not request.path.startswith("/api/plugins"):
+        plugins.emit("api_call", method=request.method, path=request.path, status=resp.status_code)
     return resp
 
 
@@ -251,6 +261,7 @@ def _save_account(acc_id):
     if existing and (existing["imap_host"], existing["username"]) != (acc["imap_host"], acc["username"]):
         database.delete_account(new_id)  # jiná schránka – stará cache neplatí
     syncer.trigger()
+    plugins.emit("accounts_changed", action="updated" if existing else "created", account_id=new_id)
     return jsonify(id=new_id)
 
 
@@ -270,6 +281,7 @@ def accounts_delete(acc_id):
     drop_connections(acc_id)
     store.delete(acc_id)
     database.delete_account(acc_id)
+    plugins.emit("accounts_changed", action="deleted", account_id=acc_id)
     return jsonify(ok=True)
 
 
@@ -1368,6 +1380,7 @@ def settings_put():
     database.bump()  # např. vypnutý filtr podobnosti vrátí zprávy na jejich místo
     i18n.set_language(result["language"])
     syncer.trigger()  # případný úklid podle nového nastavení hned
+    plugins.emit("settings_changed", changes=changes, settings=result)
     return jsonify(result)
 
 
@@ -1467,6 +1480,59 @@ def bayes_reset():
     syncer.bayes.reset()
     syncer.start_bayes_bootstrap()
     return jsonify(syncer.bayes.status())
+
+
+# --------------------------------------------------------------------------
+# Pluginy (Nastavení → Pluginy; plugins.py, docs/plugins.md)
+# --------------------------------------------------------------------------
+
+def _plugin_call(fn, *args):
+    try:
+        return fn(*args)
+    except plugins.PluginError as e:
+        if str(e) in ("not found", "not available"):
+            abort(404)
+        raise ValidationError(tr("plugins.invalidValue", field=str(e)))
+
+
+@app.get("/api/plugins")
+def plugins_list():
+    return jsonify(plugins.info(i18n.current()))
+
+
+@app.put("/api/plugins/<plugin_id>")
+def plugin_update(plugin_id):
+    """{enabled: bool} – projeví se po restartu."""
+    data = request.get_json(force=True) or {}
+    if "enabled" in data:
+        _plugin_call(plugins.set_enabled, plugin_id, bool(data["enabled"]))
+    return plugins_list()
+
+
+@app.put("/api/plugins/<plugin_id>/settings")
+def plugin_settings(plugin_id):
+    _plugin_call(plugins.save_settings, plugin_id, (request.get_json(force=True) or {}).get("values") or {})
+    return plugins_list()
+
+
+@app.post("/api/plugins/<plugin_id>/actions/<action_id>")
+def plugin_action(plugin_id, action_id):
+    _plugin_call(plugins.run_action, plugin_id, action_id)
+    return jsonify(ok=True)
+
+
+@app.post("/api/plugins/folder")
+def plugins_open_folder():
+    return _open_folder(plugins.PLUGINS_DIR)
+
+
+@app.post("/api/plugins/restart")
+def plugins_restart():
+    """Zavře okno a spustí aplikaci znovu (main.py), aby se změny pluginů projevily."""
+    if not EMBEDDED or QUIT is None:
+        return jsonify(error=tr("error.desktopOnly")), 400
+    plugins.request_restart()
+    return jsonify(ok=True)
 
 
 def _category_or_404(category):
@@ -1939,6 +2005,11 @@ def send():
 
     msg = mail.build_message(acc, to, cc, str(data.get("subject") or ""), str(data.get("body") or ""),
                              data.get("in_reply_to") or None, data.get("references") or None, attachments)
+    try:  # pluginy smí zprávu upravit (hlavičky, text, přílohy), nebo odeslání odmítnout
+        msg = plugins.apply_filter("before_send", msg, account={k: acc.get(k) for k in ("id", "name", "email")},
+                                   to=to, cc=cc, bcc=bcc)
+    except plugins.Rejected as e:
+        raise mail.MailError(str(e))
     job = lambda: _deliver(acc, msg, recipients, (to, cc, bcc))
     delay = min(max(float(data.get("delay") or 0), 0), 30)
     if not delay:

@@ -253,6 +253,7 @@
       <button type="button" data-group="app" data-i18n="settings.nav.about"></button>
       <button type="button" data-group="folders" data-i18n="settings.nav.folders"></button>
       <button type="button" data-group="accounts" data-i18n="nav.accounts"></button>
+      <button type="button" data-group="plugins" data-i18n="settings.nav.plugins"></button>
     </nav>
     <nav class="settings-nav settings-list" id="settingsList"></nav>
 
@@ -500,6 +501,63 @@
             </div>
           </div>
         </section>
+      </div>
+      <!-- Nastavení → Pluginy: přehled (plugins) a obrazovka jednoho pluginu (plugin); plugins.py -->
+      <div data-panel="plugins">
+        <div class="plugins-intro">
+          <h3 data-i18n="plugins.title"></h3>
+          <p class="note" data-i18n="plugins.intro"></p>
+          <p class="note bad" data-i18n="plugins.warning"></p>
+          <p id="pluginsSafeMode" class="note bad" hidden data-i18n="plugins.safeMode"></p>
+        </div>
+        <section class="app-sub">
+          <h3 class="sub-head" data-i18n="plugins.folderTitle"></h3>
+          <div class="app-sub-body">
+            <div>
+              <p class="note"><code id="pluginsFolder" class="data-path"></code></p>
+              <p class="note" data-i18n="plugins.folderNote"></p>
+              <p id="pluginsEmpty" class="note" hidden data-i18n="plugins.empty"></p>
+            </div>
+            <div class="app-sub-buttons">
+              <button type="button" class="btn" id="pluginsOpenFolder" data-i18n="plugins.openFolder"></button>
+            </div>
+          </div>
+        </section>
+        <div class="plugin-restart" hidden>
+          <p class="note" data-i18n="plugins.restartNeeded"></p>
+          <p class="note plugin-staged" hidden></p>
+          <button type="button" class="btn primary" data-plugin-restart data-i18n="plugins.restart"></button>
+        </div>
+      </div>
+      <div data-panel="plugin">
+        <h3><span id="pluginName"></span> <span id="pluginVersion" class="muted"></span></h3>
+        <p id="pluginMeta" class="note"></p>
+        <p id="pluginDescription" class="note plugin-description"></p>
+        <p id="pluginState" class="note"></p>
+        <p id="pluginNote" class="note bad" hidden data-i18n="plugins.note.crashed"></p>
+        <p id="pluginError" class="note bad plugin-error" hidden></p>
+        <p id="pluginStatus" class="note" hidden></p>
+        <div class="options">
+          <label class="option"><input type="checkbox" id="pluginEnabled">
+            <span data-i18n="plugins.enable"></span></label>
+        </div>
+        <p class="note" data-i18n="plugins.enableNote"></p>
+        <div id="pluginConfirm" class="plugin-confirm" hidden>
+          <p class="note bad" id="pluginConfirmText"></p>
+          <button type="button" class="btn primary" id="pluginConfirmYes" data-i18n="plugins.confirmYes"></button>
+          <button type="button" class="btn" id="pluginConfirmNo" data-i18n="common.cancel"></button>
+        </div>
+        <button type="button" class="btn" id="pluginReenable" hidden data-i18n="plugins.reenable"></button>
+        <div id="pluginActions" class="plugin-actions" hidden></div>
+        <form id="pluginForm" class="plugin-form" autocomplete="off" hidden>
+          <h3 class="sub-head" data-i18n="plugins.settingsTitle"></h3>
+          <div id="pluginFields"></div>
+          <button type="submit" class="btn primary" data-i18n="plugins.save"></button>
+        </form>
+        <div class="plugin-restart" hidden>
+          <p class="note" data-i18n="plugins.restartNeeded"></p>
+          <button type="button" class="btn primary" data-plugin-restart data-i18n="plugins.restart"></button>
+        </div>
       </div>
       <div data-panel="folder">
         <form id="folderForm" class="folder-form" autocomplete="off">

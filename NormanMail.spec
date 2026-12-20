@@ -20,6 +20,19 @@ EXCLUDES = [
     "bz2", "_bz2", "lzma", "_lzma", "multiprocessing", "_multiprocessing",
 ]
 
+# Moduly standardní knihovny, které jsou pluginům k dispozici vždy (docs/plugins.md). PyInstaller jinak přibalí
+# jen to, co importuje aplikace sama. Seznam se může jen rozšiřovat – pluginy na něj spoléhají.
+PLUGIN_STDLIB = [
+    "base64", "binascii", "calendar", "concurrent.futures", "configparser", "contextlib", "copy", "csv",
+    "dataclasses", "datetime", "difflib", "email", "email.mime.application", "email.mime.base",
+    "email.mime.multipart", "email.mime.text", "email.utils", "enum", "fnmatch", "functools", "glob", "gzip",
+    "hashlib", "hmac", "html", "html.parser", "http.client", "http.cookiejar", "imaplib", "io", "ipaddress",
+    "itertools", "json", "logging", "mimetypes", "operator", "pathlib", "platform", "plistlib", "queue", "random", "re",
+    "secrets", "shutil", "smtplib", "socket", "ssl", "statistics", "string", "struct", "subprocess", "tempfile",
+    "textwrap", "threading", "time", "traceback", "typing", "urllib.error", "urllib.parse", "urllib.request",
+    "uuid", "xml.etree.ElementTree", "zipfile", "zlib",
+]
+
 
 def unneeded(dest):
     """Soubory, které aplikace nepotřebuje: dokumentace pythonnet. (WebView2Loader pro x86/arm64 zůstává –
@@ -48,6 +61,7 @@ def google_client_datas():
 a = Analysis(
     ["main.py"],
     datas=[("static", "static"), ("assets/mailer.ico", "assets")] + google_client_datas(),
+    hiddenimports=PLUGIN_STDLIB,
     excludes=EXCLUDES,
     noarchive=False,
     optimize=2,  # bez docstringů a assertů (kontroly za běhu proto nesmí stát na assert)

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import bayes
 import db as db_module
 import mail
+import plugins
 from i18n import t as tr
 
 log = logging.getLogger("mailer.sync")
@@ -79,7 +80,7 @@ class SyncManager:
         # server dostane změnu na pozadí. Zprávy s nevyřízenou operací synchronizace nepřepisuje.
         self._ops = queue.Queue()
         self.pending = set()           # {(acc_id, folder, uid)}
-        self.notices = []              # [(id, text)] – hlášení pro UI (např. selhání operace)
+        self.notices = []              # [(id, text, level)] – hlášení pro UI (např. selhání operace)
         self._notice_seq = 0
         self._op_thread = None
 
@@ -132,9 +133,10 @@ class SyncManager:
                 self.pending.discard(k)
         self.trigger()  # srovnat se serverem (při chybě se zpráva vrátí)
 
-    def notice(self, text):
+    def notice(self, text, level="error"):
+        """Hlášení pro UI (level error = červené, info = běžné, např. z pluginu)."""
         self._notice_seq += 1
-        self.notices = (self.notices + [(self._notice_seq, text)])[-20:]
+        self.notices = (self.notices + [(self._notice_seq, text, level)])[-20:]
 
     def _pending_uids(self, acc_id, folder):
         return {u for a, f, u in list(self.pending) if a == acc_id and f == folder}
@@ -193,6 +195,7 @@ class SyncManager:
                 self.apply_folder_rules()
                 if full:
                     self.bayes_maintenance()
+                plugins.emit("sync_cycle", full=full)
             except Exception:
                 log.exception("Chyba synchronizace")
             self._wake.wait(BUSY_INTERVAL if busy else INTERVAL)
@@ -286,6 +289,9 @@ class SyncManager:
                 records = held + records
                 self.db.insert_messages(acc_id, folder, records)
                 changed = True
+                if records and plugins.wants("messages_stored"):
+                    plugins.emit("messages_stored", account_id=acc_id, folder=folder,
+                                 messages=[dict(r) for r in records])
                 if n == 0 and folder == "INBOX":
                     self.db.bump()  # první dávka doručené pošty – ukázat co nejdřív
 
