@@ -23,6 +23,44 @@ _retained = []  # objekty Objective-C, které musí žít po celou dobu běhu (o
 
 
 # --------------------------------------------------------------------------
+# Kořenové certifikáty pro TLS
+# --------------------------------------------------------------------------
+
+ROOTS_KEYCHAIN = "/System/Library/Keychains/SystemRootCertificates.keychain"
+CA_FILE_NAME = "ca-certificates.pem"
+
+
+def ensure_ca_certificates(data_dir):
+    """OpenSSL přibalené do NormanMail.app hledá kořenové certifikáty na cestě z počítače, kde se aplikace
+    sestavovala (/opt/homebrew/etc/openssl@3, /Library/Frameworks/Python.framework/…/etc/openssl), která
+    jinde neexistuje – bez nich by selhalo každé spojení (IMAP, SMTP, aktualizace: CERTIFICATE_VERIFY_FAILED).
+    Na Windows Python bere certifikáty ze systémového úložiště sám, na macOS ne. Proto se při spuštění kořenové
+    certifikáty macOS (aktualizují se se systémem) vyexportují do souboru v datové složce a nastaví se
+    SSL_CERT_FILE – ten používá ssl.create_default_context i urllib. Spuštěná ze zdrojových kódů aplikace
+    zůstává u certifikátů svého Pythonu, pokud nějaké má. Vrací použitý soubor, nebo None."""
+    if sys.platform != "darwin" or os.environ.get("SSL_CERT_FILE"):
+        return None
+    import ssl
+    if not getattr(sys, "frozen", False) and ssl.get_default_verify_paths().cafile:
+        return None
+    target = Path(data_dir) / CA_FILE_NAME
+    try:
+        pem = subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p", ROOTS_KEYCHAIN],
+                             capture_output=True, check=True, timeout=30, stdin=subprocess.DEVNULL).stdout
+        if b"-----BEGIN CERTIFICATE-----" not in pem:
+            raise ValueError("no certificates")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_bytes(pem)
+        os.replace(tmp, target)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if not target.is_file():  # jinak použít export z minulého spuštění
+            return None
+    os.environ["SSL_CERT_FILE"] = str(target)
+    return target
+
+
+# --------------------------------------------------------------------------
 # Soubory a programy
 # --------------------------------------------------------------------------
 

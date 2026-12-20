@@ -85,6 +85,30 @@ class MacOnlyTest(unittest.TestCase):
                 os.close(fd)
             self.assertEqual(run(data), 0)  # po ukončení první instance
 
+    def test_ca_certificates_from_system_for_frozen_app(self):
+        """Sestavená aplikace bere kořenové certifikáty z macOS (přibalené OpenSSL by je hledalo na cestě
+        z počítače, kde se sestavovala) a TLS s nimi ověří skutečný server."""
+        data = Path(tempfile.mkdtemp())
+        env = {k: v for k, v in os.environ.items() if k != "SSL_CERT_FILE"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "frozen", True, create=True):
+            target = macos.ensure_ca_certificates(data)
+            self.assertEqual(target, data / macos.CA_FILE_NAME)
+            self.assertEqual(os.environ["SSL_CERT_FILE"], str(target))
+            self.assertGreater(target.read_text().count("BEGIN CERTIFICATE"), 50)
+            import ssl
+            ctx = ssl.create_default_context()  # bere SSL_CERT_FILE
+            self.assertGreater(len(ctx.get_ca_certs()), 50)
+            # export selže: použije se soubor z minulého spuštění
+            os.environ.pop("SSL_CERT_FILE")
+            with mock.patch.object(macos.subprocess, "run", side_effect=OSError("no security")):
+                self.assertEqual(macos.ensure_ca_certificates(data), target)
+            os.environ.pop("SSL_CERT_FILE")
+            with mock.patch.object(macos.subprocess, "run", side_effect=OSError("no security")):
+                self.assertIsNone(macos.ensure_ca_certificates(Path(tempfile.mkdtemp())))
+            # vlastní SSL_CERT_FILE uživatele má přednost
+            os.environ["SSL_CERT_FILE"] = "/custom.pem"
+            self.assertIsNone(macos.ensure_ca_certificates(data))
+
     def test_system_language(self):
         lang = macos.system_language()
         self.assertTrue(lang is None or (lang.isalpha() and lang.islower()))

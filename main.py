@@ -44,6 +44,9 @@ from store import DATA_DIR  # noqa: E402
 APP_NAME = "Norman Mail"
 MACOS = sys.platform == "darwin"
 
+# certifikáty pro TLS ještě před prvním spojením (pluginy v setup, aktualizace, pošta) – viz macos.py
+macos.ensure_ca_certificates(DATA_DIR)
+
 
 def ensure_single_instance():
     """Pro jedna data smí běžet jen jedna instance. Musí proběhnout před importem app, který otevírá

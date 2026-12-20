@@ -351,6 +351,7 @@ hlášení. Průběh hlaste přes `ctx.set_status` – obrazovka pluginu se při
 | `languages/` | překlady uživatele | volitelně |
 | `google_client.json` | vlastní OAuth klient Googlu (jen pokud ho uživatel zadal) | volitelně |
 | `mailer.key` | polovina klíče k databázím (portable režim / bez klíčenky) | **nikdy** |
+| `ca-certificates.pem` | macOS: kořenové certifikáty systému pro TLS (vytváří se při každém spuštění) | ne |
 | `plugins/`, `plugins.json`, `plugin-data/`, `plugin-staging/` | pluginy, jejich povolení, nastavení a data | ne (pluginy se nesmí povolovat samy) |
 | `webview/` | data prohlížeče okna | ne |
 
@@ -437,7 +438,7 @@ ctx.restart()                                           # nebo nechat na příš
 ```
 
 - Cesta je relativní k datové složce. Zakázané jsou databáze (`mailer.db*`, `userdata.db*`), `accounts.json`
-  (obojí jen přes `import_user_data`, který každý záznam ověří), `mailer.key`, `plugins…`, `plugin-data`,
+  (obojí jen přes `import_user_data`, který každý záznam ověří), `mailer.key`, `ca-certificates.pem`, `plugins…`, `plugin-data`,
   `plugin-staging`, `webview`, soubory `*.lock` a cesty s `..` nebo absolutní.
 - Připravené soubory se vymění při příštím spuštění před načtením jádra. Dosavadní soubor zůstane jako
   `<název>.bak`. Nastavení → Pluginy ukazuje, co čeká na výměnu, a nabízí restart.

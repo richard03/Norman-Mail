@@ -61,7 +61,7 @@ FIELD_TYPES = ("text", "password", "number", "checkbox", "select")
 # ctx.import_user_data, které ověří každý záznam), klíč databáze a účty (u nich hlídá import, aby se uložené
 # heslo neposlalo na jiný server)
 PROTECTED = {"plugins", "plugins.json", "plugin-data", "plugin-staging", "plugin-starting", "webview",
-             "mailer.key", "accounts.json", "accounts.tmp"}
+             "mailer.key", "accounts.json", "accounts.tmp", "ca-certificates.pem"}
 PROTECTED_PREFIXES = ("mailer.db", "userdata.db")
 
 log = logging.getLogger("mailer.plugins")
