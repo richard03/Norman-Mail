@@ -60,13 +60,23 @@ TRACKED = (
     ("bayes", "bf_trained", "1", "{r}.key", ("key", "cls", "tokens")),
 )
 
+# weak=1: posudek, který aplikace odvodila sama (automatické učení filtru, bayes.train(auto=True)). Při sporu
+# prohraje s každým záznamem od uživatele bez ohledu na čas, mezi sebou rozhoduje čas (viz _rank).
 STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ud.sync_state(
     section TEXT NOT NULL, key TEXT NOT NULL, stamp TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(section, key));
+    weak INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(section, key));
 CREATE INDEX IF NOT EXISTS ud.ix_sync_state_stamp ON sync_state(stamp);
 CREATE TEMP TABLE IF NOT EXISTS sync_mute(x);
+CREATE TEMP TABLE IF NOT EXISTS sync_auto(x);
 """
+
+
+def _rank(version):
+    """Pořadí verzí záznamu pro last-writer-wins: posudek uživatele vždy před automatickým, pak podle razítka.
+    Je to úplné uspořádání stejné na všech počítačích, takže se počítače vždy shodnou."""
+    stamp, weak = version
+    return (0 if weak else 1, stamp)
 
 
 class SyncError(ValueError):
@@ -138,6 +148,8 @@ class UserSync:
         c = database._conn
         with database._lock:
             c.executescript(STATE_SCHEMA)
+            if "weak" not in {r[1] for r in c.execute("PRAGMA ud.table_info(sync_state)")}:
+                c.execute("ALTER TABLE ud.sync_state ADD COLUMN weak INTEGER NOT NULL DEFAULT 0")
             self.device = self._device()
             last = c.execute("SELECT MAX(stamp) FROM sync_state").fetchone()[0]
             self.clock = Clock(self.device, last if last and STAMP_RE.match(last) else None)
@@ -183,21 +195,26 @@ class UserSync:
         mute = "NOT EXISTS (SELECT 1 FROM temp.sync_mute)"
         # UPSERT, ne INSERT OR REPLACE: konfliktní pravidlo vnějšího příkazu (např. INSERT OR IGNORE v aplikaci)
         # by přebilo OR REPLACE uvnitř triggeru
-        put = "INSERT INTO sync_state(section, key, stamp, deleted) "
-        up = " ON CONFLICT(section, key) DO UPDATE SET stamp=excluded.stamp, deleted=excluded.deleted"
+        put = "INSERT INTO sync_state(section, key, stamp, deleted, weak) "
+        up = (" ON CONFLICT(section, key) DO UPDATE SET stamp=excluded.stamp, deleted=excluded.deleted, "
+              "weak=excluded.weak")
+        auto = "EXISTS (SELECT 1 FROM temp.sync_auto)"  # změnu dělá automatické učení (bayes.train(auto=True))
         for section, table, cond, key, cols in TRACKED:
             sec = _sql_str(section)
             new_c, old_c = cond.format(r="NEW"), cond.format(r="OLD")
             new_k, old_k = key.format(r="NEW"), key.format(r="OLD")
             yield (f"CREATE TEMP TRIGGER IF NOT EXISTS nm_sync_{table}_i AFTER INSERT ON ud.{table} "
-                   f"WHEN ({new_c}) AND {mute} BEGIN {put}VALUES({sec}, {new_k}, nm_sync_stamp(), 0){up}; END")
+                   f"WHEN ({new_c}) AND {mute} BEGIN {put}VALUES({sec}, {new_k}, nm_sync_stamp(), 0, {auto}){up}; END")
             yield (f"CREATE TEMP TRIGGER IF NOT EXISTS nm_sync_{table}_d AFTER DELETE ON ud.{table} "
-                   f"WHEN ({old_c}) AND {mute} BEGIN {put}VALUES({sec}, {old_k}, nm_sync_stamp(), 1){up}; END")
+                   f"WHEN ({old_c}) AND {mute} BEGIN {put}VALUES({sec}, {old_k}, nm_sync_stamp(), 1, {auto}){up}; END")
             of = f" OF {', '.join(cols)}" if cols else ""
             yield (f"CREATE TEMP TRIGGER IF NOT EXISTS nm_sync_{table}_u AFTER UPDATE{of} ON ud.{table} WHEN {mute} BEGIN "
-                   f"{put}SELECT {sec}, {old_k}, nm_sync_stamp(), 1 WHERE ({old_c}) AND NOT (({new_c}) AND {old_k} IS {new_k}){up}; "
-                   f"{put}SELECT {sec}, {new_k}, nm_sync_stamp(), 0 WHERE ({new_c}){up}; END")
-        # přejmenování složky: pravidla a naučené zprávy odkazují na složku názvem – poslat je znovu
+                   f"{put}SELECT {sec}, {old_k}, nm_sync_stamp(), 1, {auto} WHERE ({old_c}) AND NOT (({new_c}) AND {old_k} IS {new_k}){up}; "
+                   f"{put}SELECT {sec}, {new_k}, nm_sync_stamp(), 0, {auto} WHERE ({new_c}){up}; END")
+        # přejmenování složky: pravidla a naučené zprávy odkazují na složku názvem – poslat je znovu (druh
+        # záznamu – ruční / automatický – zůstává)
+        put = "INSERT INTO sync_state(section, key, stamp, deleted) "
+        up = " ON CONFLICT(section, key) DO UPDATE SET stamp=excluded.stamp, deleted=excluded.deleted"
         yield (f"CREATE TEMP TRIGGER IF NOT EXISTS nm_sync_folder_rename AFTER UPDATE OF name ON ud.user_folders "
                f"WHEN OLD.name IS NOT NEW.name AND {mute} BEGIN "
                f"{put}SELECT 'folder_rules', value, nm_sync_stamp(), 0 FROM user_folder_rules "
@@ -264,10 +281,10 @@ class UserSync:
         out = []
         with self.db._lock:
             c = self.db._conn
-            rows = c.execute("SELECT section, key, stamp, deleted FROM sync_state WHERE stamp > ? ORDER BY stamp",
+            rows = c.execute("SELECT section, key, stamp, deleted, weak FROM sync_state WHERE stamp > ? ORDER BY stamp",
                              (since or "",)).fetchall()
             folders = {str(r[0]): r[1] for r in c.execute("SELECT id, name FROM user_folders")}
-            for section, local_key, stamp, deleted in rows:
+            for section, local_key, stamp, deleted, weak in rows:
                 try:
                     gkey = self._global_key(section, local_key, ref_of)
                     value = None if deleted else self._value(c, section, local_key, ref_of, by_ref, folders)
@@ -276,7 +293,7 @@ class UserSync:
                 if not deleted and value is None:
                     continue  # záznam mezitím zmizel bez náhrobku (nemělo by nastat)
                 out.append((section, gkey, stamp, int(deleted),
-                            None if deleted else json.dumps(value, ensure_ascii=False)))
+                            None if deleted else json.dumps(value, ensure_ascii=False), int(weak)))
         cursor = max((r[2] for r in rows), default=since or ZERO + self.device)
         _write_file(Path(dest), bytes(key), out, {"format": str(FORMAT), "app_version": app_version,
                                                   "device": self.device, "created": str(time.time()),
@@ -355,7 +372,7 @@ class UserSync:
         summary = {"applied": 0, "unchanged": 0, "skipped": [], "device": header.get("device"),
                    "app_version": header.get("app_version")}
         by_section = {s: [] for s in SECTIONS}
-        for section, gkey, stamp, deleted, value in records:
+        for section, gkey, stamp, deleted, value, weak in records:
             if section not in by_section:
                 continue  # sekce z novější verze aplikace
             if not (isinstance(gkey, str) and isinstance(stamp, str) and STAMP_RE.match(stamp) and stamp[:13] <= limit):
@@ -367,7 +384,7 @@ class UserSync:
                 except (TypeError, ValueError, RecursionError):
                     summary["skipped"].append({"section": section, "key": gkey, "reason": "invalid value"})
                     continue
-            by_section[section].append((gkey, stamp, bool(deleted), value))
+            by_section[section].append((gkey, (stamp, weak is not None and weak != 0), bool(deleted), value))
 
         effects = {"settings": {}, "new_category_rules": [], "accounts": [], "deleted_accounts": []}
         self._import_accounts(by_section.pop("accounts"), accounts_api, summary, effects)
@@ -377,8 +394,8 @@ class UserSync:
             c.execute("INSERT INTO temp.sync_mute VALUES(1)")
             try:
                 for section in SECTIONS[1:]:
-                    for gkey, stamp, deleted, value in by_section[section]:
-                        self._import_one(c, section, gkey, stamp, deleted, value, ref_to_id, summary, effects)
+                    for gkey, version, deleted, value in by_section[section]:
+                        self._import_one(c, section, gkey, version, deleted, value, ref_to_id, summary, effects)
                 for rid in effects["new_category_rules"]:  # jako nové pravidlo v aplikaci: zařadit i doručenou poštu
                     c.execute("INSERT OR IGNORE " + db_module._PLACE_SQL.format(where="r.id=?"), (time.time(), rid))
             finally:
@@ -391,19 +408,22 @@ class UserSync:
         summary["settings"] = effects["settings"]
         return summary
 
-    def _state(self, c, section, key):
-        return c.execute("SELECT stamp FROM sync_state WHERE section=? AND key=?", (section, key)).fetchone()
+    def _newer(self, c, section, key, version) -> bool:
+        """Je příchozí záznam (version = (razítko, automatický?)) novější než místní stav?"""
+        row = c.execute("SELECT stamp, weak FROM sync_state WHERE section=? AND key=?", (section, key)).fetchone()
+        return row is None or _rank(version) > _rank((row[0], bool(row[1])))
 
-    def _set_state(self, c, section, key, stamp, deleted):
-        c.execute("INSERT OR REPLACE INTO sync_state(section, key, stamp, deleted) VALUES(?, ?, ?, ?)",
-                  (section, key, stamp, int(deleted)))
+    def _set_state(self, c, section, key, version, deleted):
+        stamp, weak = version
+        c.execute("INSERT OR REPLACE INTO sync_state(section, key, stamp, deleted, weak) VALUES(?, ?, ?, ?, ?)",
+                  (section, key, stamp, int(deleted), int(weak)))
         self.clock.observe(stamp)
 
     def _import_accounts(self, records, api, summary, effects):
-        for ref, stamp, deleted, value in records:
+        for ref, version, deleted, value in records:
             with self.db._lock:
-                st = self._state(self.db._conn, "accounts", ref)
-            if st and st[0] >= stamp:
+                newer = self._newer(self.db._conn, "accounts", ref, version)
+            if not newer:
                 summary["unchanged"] += 1
                 continue
             local = api.store.find_by_ref(ref)
@@ -421,14 +441,13 @@ class UserSync:
                 summary["skipped"].append({"section": "accounts", "key": ref, "reason": str(e)})
                 continue
             with self.db._lock:
-                self._set_state(self.db._conn, "accounts", ref, stamp, deleted)
+                self._set_state(self.db._conn, "accounts", ref, version, deleted)
             summary["applied"] += 1
 
-    def _import_one(self, c, section, gkey, stamp, deleted, value, ref_to_id, summary, effects):
+    def _import_one(self, c, section, gkey, version, deleted, value, ref_to_id, summary, effects):
         try:
             key = self._local_key(section, gkey, ref_to_id)
-            st = self._state(c, section, key)
-            if st and st[0] >= stamp:
+            if not self._newer(c, section, key, version):
                 summary["unchanged"] += 1
                 return
             c.execute("SAVEPOINT nm_sync_record")  # chyba jednoho záznamu nevrátí ostatní
@@ -450,7 +469,7 @@ class UserSync:
         except (db_module.sqlite3.IntegrityError, ValueError, KeyError, TypeError) as e:
             summary["skipped"].append({"section": section, "key": gkey, "reason": f"{type(e).__name__}: {e}"})
             return
-        self._set_state(c, section, key, stamp, deleted)
+        self._set_state(c, section, key, version, deleted)
         summary["applied"] += 1
 
     @staticmethod
@@ -621,10 +640,10 @@ def _write_file(dest: Path, key: bytes, records, header):
         conn.execute(f"PRAGMA key = {_key_clause(key)}")
         conn.execute("BEGIN")
         conn.execute("CREATE TABLE header(name TEXT PRIMARY KEY, value TEXT)")
-        conn.execute("CREATE TABLE records(section TEXT, key TEXT, stamp TEXT, deleted INTEGER, value TEXT, "
+        conn.execute("CREATE TABLE records(section TEXT, key TEXT, stamp TEXT, deleted INTEGER, value TEXT, weak INTEGER, "
                      "PRIMARY KEY(section, key))")
         conn.executemany("INSERT INTO header VALUES(?, ?)", header.items())
-        conn.executemany("INSERT OR REPLACE INTO records VALUES(?, ?, ?, ?, ?)", records)
+        conn.executemany("INSERT OR REPLACE INTO records VALUES(?, ?, ?, ?, ?, ?)", records)
         conn.execute("COMMIT")
     finally:
         conn.close()
@@ -650,7 +669,9 @@ def _read_file(src: Path, key):
                 raise SyncError("not a Norman Mail user data file")
             if fmt > FORMAT:
                 raise SyncError(f"the file has format {fmt}, this application supports {FORMAT} – update it")
-            records = conn.execute("SELECT section, key, stamp, deleted, value FROM records").fetchall()
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(records)")}
+            weak = "weak" if "weak" in cols else "0"
+            records = conn.execute(f"SELECT section, key, stamp, deleted, value, {weak} FROM records").fetchall()
         except db_module.sqlite3.DatabaseError as e:
             raise SyncError(f"cannot read the file (wrong key or damaged file): {e}")
     except ValueError as e:

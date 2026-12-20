@@ -322,13 +322,21 @@ class BayesFilter:
                 "bootstrap": dict(self.bootstrap_state)}
 
     # ---- učení
-    def train(self, key, tokens, cls) -> bool:
-        """Naučí zprávu jako třídu. Pokud už byla naučená jako jiná třída, posudek se přehodí."""
+    def train(self, key, tokens, cls, auto=False) -> bool:
+        """Naučí zprávu jako třídu. Pokud už byla naučená jako jiná třída, posudek se přehodí.
+        auto=True: posudek odvodila aplikace sama (první učení, potvrzení po CONFIRM_AFTER), ne uživatel. Takový
+        nikdy nepřepíše už naučenou zprávu a při synchronizaci prohraje s každým ručním posudkem (usersync)."""
         def tx(c):
             row = c.execute("SELECT cls FROM bf_trained WHERE key=?", (key,)).fetchone()
-            if row and row[0] == cls:
+            if row and (auto or row[0] == cls):
                 return False
-            store_trained(c, key, cls, tokens, time.time())
+            if auto:
+                c.execute("INSERT INTO temp.sync_auto VALUES(1)")
+            try:
+                store_trained(c, key, cls, tokens, time.time())
+            finally:
+                if auto:
+                    c.execute("DELETE FROM temp.sync_auto")
             return True
         return self.db._tx(tx)
 
@@ -367,8 +375,9 @@ class BayesFilter:
             tokens = raw_tokens(raw) if raw else None
         return tokens
 
-    def learn(self, M, acc_id, folder, uids, cls) -> int:
-        """Naučí zprávy (podle UID ve složce) jako třídu – slova bez stahování, když to jde. Vrací počet."""
+    def learn(self, M, acc_id, folder, uids, cls, auto=False) -> int:
+        """Naučí zprávy (podle UID ve složce) jako třídu – slova bez stahování, když to jde. Vrací počet.
+        auto: viz train."""
         keys, missing = {}, []
         for uid in uids:
             row = self.db.message(acc_id, folder, uid)
@@ -384,7 +393,7 @@ class BayesFilter:
             for uid, tokens in fetched.items():
                 if uid in recs:
                     keys[uid] = (db_module.message_key(recs[uid]), tokens)
-        n = sum(self.train(key, tokens, cls) for key, tokens in keys.values())
+        n = sum(self.train(key, tokens, cls, auto=auto) for key, tokens in keys.values())
         if n:
             log.info("Bayes: naučeno %d zpráv jako %s", n, cls)
         return n
@@ -503,7 +512,7 @@ class BayesFilter:
         for key, tokens, auto in rows:
             cls, done = self._confirmed_class(key, auto)
             if cls:
-                learned += self.train(key, json.loads(tokens), cls)
+                learned += self.train(key, json.loads(tokens), cls, auto=True)
             if done and not cls:
                 self.db._q("DELETE FROM bf_seen WHERE key=? AND key NOT IN (SELECT key FROM bf_auto)", (key,))
         self.db._q("DELETE FROM bf_seen WHERE created<?", (now - FORGET_AFTER,))
@@ -576,11 +585,11 @@ class BayesFilter:
                     try:
                         local = [u for u in chunk if (r := self.db.message(acc_id, folder, u))
                                  and self.tokens_for(r) is not None]
-                        self.learn(None, acc_id, folder, local, cls)  # bez stahování
+                        self.learn(None, acc_id, folder, local, cls, auto=True)  # bez stahování
                         rest = [u for u in chunk if u not in local]
                         if rest:
                             with pool.get(accounts[acc_id]) as M:
-                                self.learn(M, acc_id, folder, rest, cls)
+                                self.learn(M, acc_id, folder, rest, cls, auto=True)
                     except Exception as e:
                         log.warning("Bayes: první učení (%s): %s", acc_id, e)
                     self.bootstrap_state["done"] += len(chunk)

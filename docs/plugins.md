@@ -381,6 +381,11 @@ importované, i když hodiny počítače jdou pozadu. Výsledek proto nezávisí
 dva počítače, které si vymění soubory, mají stejná data. Import nikdy nepřepíše celá data, jen jednotlivé
 záznamy, a stará kopie nic novějšího nepřepíše.
 
+Výjimkou z pravidla „vyhraje novější“ je naučený filtr: posudky, které si aplikace odvodí sama (první učení
+z existujících zpráv, potvrzení zprávy, která 3 dny leží na místě), **vždy prohrají s posudkem uživatele**,
+i když jsou novější. Nový počítač, který se naučí dřív, než proběhne první synchronizace, tak nepřepíše ruční
+učení z ostatních počítačů. Mezi dvěma ručními (nebo dvěma automatickými) posudky rozhoduje čas.
+
 **Co soubor obsahuje.** Nastavení (kromě nastavení počítače), účty bez hesel, pravidla Spamu, Nedůležitých
 a Notifikací, složky aplikace s pravidly, ToDo, Vyřešené, ruční zařazení, odložení a naučený filtr. Účty se
 odkazují schránkou (přihlašovací jméno + IMAP server), složky aplikace názvem, takže místní `id` se mezi

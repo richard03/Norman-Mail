@@ -328,6 +328,72 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(usersync._read_file(path, SYNC_KEY)[1], [])
 
 
+class AutomaticTrainingTest(unittest.TestCase):
+    """Automatické učení filtru (první učení, potvrzení) nesmí přepsat ruční posudek, ani když proběhne později
+    (nový počítač se naučí z existujících zpráv dřív, než dorazí první synchronizace)."""
+
+    def setUp(self):
+        self.a, self.b = Machine("a1"), Machine("b1")
+        self.fid = self.a.db.create_user_folder("Faktury", "a1", "Faktury", False, False)
+        bayes.BayesFilter(self.a.db).train("<1@x>", {"faktura"}, f"folder:{self.fid}")  # ručně na A
+        time.sleep(0.002)
+        bayes.BayesFilter(self.b.db).train("<1@x>", {"faktura"}, bayes.INBOX, auto=True)  # první učení na B
+
+    def cls(self, m):
+        folders = {f"folder:{f['id']}": f"folder:{f['name']}" for f in m.db.user_folders()}
+        return [folders.get(c, c) for (c,) in m.rows("SELECT cls FROM bf_trained WHERE key='<1@x>'")]
+
+    def test_manual_beats_newer_automatic_in_both_directions(self):
+        self.b.pull(self.a)
+        self.assertEqual(self.cls(self.b), ["folder:Faktury"])
+        self.a.pull(self.b)
+        self.assertEqual(self.cls(self.a), ["folder:Faktury"])
+        # opačné pořadí výměny: A nejdřív dostane automatický posudek z B
+        a2, b2 = Machine("a1"), Machine("b1")
+        fid = a2.db.create_user_folder("Faktury", "a1", "Faktury", False, False)
+        bayes.BayesFilter(a2.db).train("<1@x>", {"faktura"}, f"folder:{fid}")
+        time.sleep(0.002)
+        bayes.BayesFilter(b2.db).train("<1@x>", {"faktura"}, bayes.INBOX, auto=True)
+        a2.pull(b2)
+        b2.pull(a2)
+        self.assertEqual(self.cls(a2), ["folder:Faktury"])
+        self.assertEqual(self.cls(b2), ["folder:Faktury"])
+        token_counts = dict(b2.rows("SELECT cls, n FROM bf_tokens WHERE token='faktura' AND n>0"))
+        self.assertEqual(list(token_counts.values()), [1])  # automatický posudek se z počtů odečetl
+
+    def test_manual_relearning_still_wins_by_time(self):
+        self.b.pull(self.a)
+        time.sleep(0.002)
+        bayes.BayesFilter(self.b.db).train("<1@x>", {"faktura"}, bayes.SPAM)  # uživatel na B přeučí
+        self.a.pull(self.b)
+        self.assertEqual(self.cls(self.a), ["spam"])
+
+    def test_automatic_training_does_not_overwrite_locally(self):
+        bf = bayes.BayesFilter(self.a.db)
+        self.assertFalse(bf.train("<1@x>", {"faktura"}, bayes.INBOX, auto=True))
+        self.assertEqual(self.cls(self.a), ["folder:Faktury"])
+
+    def test_automatic_records_propagate_and_newer_automatic_wins(self):
+        bayes.BayesFilter(self.b.db).train("<2@x>", {"x"}, bayes.INBOX, auto=True)
+        self.a.pull(self.b)
+        self.assertEqual(self.a.rows("SELECT cls FROM bf_trained WHERE key='<2@x>'"), [("inbox",)])
+        self.assertEqual(self.a.rows("SELECT weak FROM sync_state WHERE key='<2@x>'"), [(1,)])
+        bayes.BayesFilter(self.b.db).train("<2@x>", {"x"}, bayes.SPAM)  # ruční posudek po automatickém
+        self.a.pull(self.b)
+        self.assertEqual(self.a.rows("SELECT cls, (SELECT weak FROM sync_state WHERE key='<2@x>') FROM bf_trained "
+                                     "WHERE key='<2@x>'"), [("spam", 0)])
+
+    def test_confirm_is_automatic(self):
+        bf = bayes.BayesFilter(self.b.db)
+        self.b.db.insert_messages("b1", "INBOX", [rec(7)])
+        bf.see("<7@example.com>", "b1", {"slovo"})
+        self.b.db._q("UPDATE bf_seen SET created=0")
+        self.b.db._q("UPDATE messages SET seen=1")
+        self.assertEqual(bf.confirm(), 1)
+        self.assertEqual(self.b.rows("SELECT weak FROM sync_state WHERE section='bayes' AND key='<7@example.com>'"),
+                         [(1,)])
+
+
 class AccountSyncTest(unittest.TestCase):
     def test_new_account_without_password_and_never_in_file(self):
         a = Machine("a1")
@@ -419,6 +485,7 @@ class UntrustedFileTest(unittest.TestCase):
 
     def forged(self, records, header=None):
         path = self.a.dir / f"forged-{time.monotonic_ns()}.nmsync"
+        records = [r if len(r) == 6 else (*r, 0) for r in records]  # (sekce, klíč, razítko, smazáno, hodnota, auto)
         usersync._write_file(path, SYNC_KEY, records, header or {"format": "1", "device": "f" * 12})
         return path
 
