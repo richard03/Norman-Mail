@@ -141,6 +141,10 @@ def guard():
 def security_headers(resp):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    if request.endpoint == "static" and request.view_args["filename"] == "plugin.html":
+        # Vlastní omezení v plugin.html. Do rámce jej smí vložit jen aplikace.
+        resp.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+        return resp
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; object-src 'none'; frame-src 'self'; "
         "img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:"
@@ -1541,16 +1545,20 @@ def plugin_update(plugin_id):
     return plugins_list()
 
 
-@app.put("/api/plugins/<plugin_id>/settings")
-def plugin_settings(plugin_id):
-    _plugin_call(plugins.save_settings, plugin_id, (request.get_json(force=True) or {}).get("values") or {})
-    return plugins_list()
+@app.get("/api/plugins/<plugin_id>/page")
+def plugin_page(plugin_id):
+    return jsonify(html=_plugin_call(plugins.settings_page, plugin_id))
 
 
-@app.post("/api/plugins/<plugin_id>/actions/<action_id>")
-def plugin_action(plugin_id, action_id):
-    _plugin_call(plugins.run_action, plugin_id, action_id)
-    return jsonify(ok=True)
+@app.post("/api/plugins/<plugin_id>/page")
+def plugin_message(plugin_id):
+    try:
+        message = request.get_json(force=True)
+        if not isinstance(message, dict) or "message" not in message:
+            abort(400)
+        return jsonify(result=_plugin_call(plugins.page_message, plugin_id, message["message"]))
+    except plugins.Rejected as e:
+        raise ValidationError(str(e))
 
 
 @app.post("/api/plugins/folder")

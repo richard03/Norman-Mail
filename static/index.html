@@ -537,27 +537,18 @@
         <p id="pluginNote" class="note bad" hidden data-i18n="plugins.note.crashed"></p>
         <p id="pluginError" class="note bad plugin-error" hidden></p>
         <p id="pluginStatus" class="note" hidden></p>
-        <div class="options">
-          <label class="option"><input type="checkbox" id="pluginEnabled">
-            <span data-i18n="plugins.enable"></span></label>
-        </div>
-        <p class="note" data-i18n="plugins.enableNote"></p>
+        <button type="button" id="pluginEnabled" role="switch" aria-checked="false" data-i18n-aria-label="plugins.enable"></button>
         <div id="pluginConfirm" class="plugin-confirm" hidden>
           <p class="note bad" id="pluginConfirmText"></p>
           <button type="button" class="btn primary" id="pluginConfirmYes" data-i18n="plugins.confirmYes"></button>
           <button type="button" class="btn" id="pluginConfirmNo" data-i18n="common.cancel"></button>
         </div>
         <button type="button" class="btn" id="pluginReenable" hidden data-i18n="plugins.reenable"></button>
-        <div id="pluginActions" class="plugin-actions" hidden></div>
-        <form id="pluginForm" class="plugin-form" autocomplete="off" hidden>
-          <h3 class="sub-head" data-i18n="plugins.settingsTitle"></h3>
-          <div id="pluginFields"></div>
-          <button type="submit" class="btn primary" data-i18n="plugins.save"></button>
-        </form>
         <div class="plugin-restart" hidden>
           <p class="note" data-i18n="plugins.restartNeeded"></p>
           <button type="button" class="btn primary" data-plugin-restart data-i18n="plugins.restart"></button>
         </div>
+        <div id="pluginPage"></div>
       </div>
       <div data-panel="folder">
         <form id="folderForm" class="folder-form" autocomplete="off">

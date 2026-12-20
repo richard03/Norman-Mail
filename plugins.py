@@ -53,10 +53,9 @@ LOG_NAME = "plugin.log"   # ctx.log a chyby pluginu (v data_dir pluginu)
 LOG_MAX = 1024 * 1024     # větší log se při spuštění odsune jako plugin.log.1
 
 EVENTS = ("ready", "shutdown", "settings_changed", "accounts_changed", "api_call", "messages_stored",
-          "sync_cycle", "config_changed", "user_data_changed")
+          "sync_cycle", "user_data_changed")
 SYNC_EVENTS = ("ready", "shutdown")  # ostatní události dostává plugin ve vlastním vlákně (nebrzdí aplikaci)
 FILTERS = ("before_send",)
-FIELD_TYPES = ("text", "password", "number", "checkbox", "select")
 # soubory a složky v datové složce, které ctx.stage_file vyměnit nesmí: databáze (uživatelská data jen přes
 # ctx.import_user_data, které ověří každý záznam), klíč databáze a účty (u nich hlídá import, aby se uložené
 # heslo neposlalo na jiný server)
@@ -177,23 +176,6 @@ def _check_text(value, what):
         raise PluginError(f"{what}: expected a string or {{language: text}}")
 
 
-def _check_field(f):
-    if not isinstance(f, dict) or not isinstance(f.get("key"), str) or not re.match(r"^[A-Za-z0-9_.-]{1,60}$", f["key"]):
-        raise PluginError("settings: every field needs a 'key' (letters, digits, _ . -)")
-    if f.get("type", "text") not in FIELD_TYPES:
-        raise PluginError(f"settings.{f['key']}: unknown type (allowed: {', '.join(FIELD_TYPES)})")
-    _check_text(f.get("label", f["key"]), f"settings.{f['key']}.label")
-    if "help" in f:
-        _check_text(f["help"], f"settings.{f['key']}.help")
-    if f.get("type") == "select":
-        opts = f.get("options")
-        if not isinstance(opts, list) or not opts or not all(isinstance(o, dict) and isinstance(o.get("value"), str)
-                                                              for o in opts):
-            raise PluginError(f"settings.{f['key']}: 'select' needs options [{{value, label}}]")
-        for o in opts:
-            _check_text(o.get("label", o["value"]), f"settings.{f['key']}.options.label")
-
-
 def read_manifest(folder: Path) -> dict:
     """Načte a ověří plugin.json. Chyba → PluginError (s textem pro autora pluginu)."""
     try:
@@ -215,16 +197,6 @@ def read_manifest(folder: Path) -> dict:
             _check_text(m[key], key)
     if not isinstance(m.get("api", 1), int):
         raise PluginError("'api' must be an integer")
-    for f in m.get("settings", []) if isinstance(m.get("settings", []), list) else [None]:
-        _check_field(f)
-    keys = [f["key"] for f in m.get("settings", [])]
-    if len(keys) != len(set(keys)):
-        raise PluginError("settings: duplicate key")
-    actions = m.get("actions", [])
-    if not isinstance(actions, list) or not all(isinstance(a, dict) and isinstance(a.get("id"), str) for a in actions):
-        raise PluginError("actions: expected [{id, label}]")
-    for a in actions:
-        _check_text(a.get("label", a["id"]), f"actions.{a['id']}.label")
     if not (folder / ENTRY).is_file():
         raise PluginError(f"{ENTRY} is missing")
     _plugin_files(folder)  # symbolické odkazy
@@ -247,7 +219,8 @@ class Plugin:
         self.ctx = None
         self.handlers = {}           # událost -> [fn]
         self.filters = {}            # filtr -> [fn]
-        self.actions = {}            # id akce -> fn
+        self.page_html = None
+        self.page_handler = None
         self.timers = []
         self.start_entry = {}        # záznam z plugins.json při spuštění (změna od té doby = potřeba restartu)
         self._queue = None
@@ -314,44 +287,6 @@ class Plugin:
             t.cancel()
         if self._queue is not None:
             self._queue.put((None, ()))
-
-    # -------------------------------------------------------------- nastavení
-
-    def fields(self) -> list:
-        return [dict(f, type=f.get("type", "text")) for f in self.manifest.get("settings", [])]
-
-    def values(self) -> dict:
-        """Hodnoty nastavení (bez hesel) doplněné výchozími."""
-        stored = load_state().get(self.id, {}).get("settings", {})
-        out = {}
-        for f in self.fields():
-            if f["type"] == "password":
-                continue
-            default = f.get("default", {"checkbox": False, "number": 0}.get(f["type"], ""))
-            out[f["key"]] = stored.get(f["key"], default)
-        return out
-
-
-def _coerce(field, value):
-    """Hodnota z formuláře podle typu pole; neplatná → PluginError."""
-    t = field["type"]
-    if t == "checkbox":
-        return bool(value)
-    if t == "number":
-        try:
-            n = float(value)
-        except (TypeError, ValueError):
-            raise PluginError(field["key"])
-        n = int(n) if n == int(n) else n
-        if ("min" in field and n < field["min"]) or ("max" in field and n > field["max"]):
-            raise PluginError(field["key"])
-        return n
-    value = "" if value is None else str(value)
-    if t == "select" and value not in {o["value"] for o in field["options"]}:
-        raise PluginError(field["key"])
-    if len(value) > 4000:
-        raise PluginError(field["key"])
-    return value
 
 
 class _Event(types.SimpleNamespace):
@@ -420,35 +355,24 @@ class Context:
         self._plugin.filters.setdefault(name, []).append(fn)
         return fn
 
-    def action(self, action_id, fn=None):
-        """Obsluha tlačítka z manifestu (actions). fn() běží na pozadí; vrácený text se ukáže uživateli."""
-        if action_id not in {a["id"] for a in self._plugin.manifest.get("actions", [])}:
-            raise PluginError(f"action {action_id!r} is not declared in {MANIFEST}")
-        if fn is None:
-            return lambda f: self.action(action_id, f)
-        self._plugin.actions[action_id] = fn
-        return fn
+    def settings_page(self, html: str, handler=None):
+        """Vlastní HTML nastavení a volitelná obsluha zpráv ze stránky (JSON → JSON)."""
+        if not isinstance(html, str) or (handler is not None and not callable(handler)):
+            raise PluginError("settings_page expects HTML and an optional callable")
+        self._plugin.page_html = html
+        self._plugin.page_handler = handler
 
     # -------------------------------------------------------------- nastavení a tajemství
 
     @property
     def settings(self) -> dict:
-        """Hodnoty nastavení z manifestu (bez polí typu password – ta vrací ctx.setting / get_secret)."""
-        return self._plugin.values()
+        return load_state().get(self.id, {}).get("settings", {})
 
     def setting(self, key, default=None):
-        field = next((f for f in self._plugin.fields() if f["key"] == key), None)
-        if field and field["type"] == "password":
-            return self.get_secret("setting:" + key) or default
-        return self._plugin.values().get(key, default)
+        return self.settings.get(key, default)
 
     def set_setting(self, key, value):
-        field = next((f for f in self._plugin.fields() if f["key"] == key), None)
-        if field is None:
-            raise PluginError(f"setting {key!r} is not declared in {MANIFEST}")
-        if field["type"] == "password":
-            return self.set_secret("setting:" + key, value)
-        value = _coerce(field, value)
+        """Volitelné místní úložiště hodnot JSON. Na hesla použijte set_secret."""
         with _lock:
             settings = dict(load_state().get(self.id, {}).get("settings", {}), **{key: value})
             _update_state(self.id, settings=settings)
@@ -855,11 +779,6 @@ def emit(event, **data):
             p.post(fn, _Event(name=event, **data))
 
 
-def emit_to(plugin, event, **data):
-    for fn in plugin.handlers.get(event, []):
-        plugin.post(fn, _Event(name=event, **data))
-
-
 def apply_filter(name, value, **data):
     """Filtr: hodnotu postupně upraví pluginy. Rejected se předá volajícímu, jiné chyby se jen zaznamenají."""
     for p in loaded():
@@ -893,21 +812,6 @@ def restart_requested() -> bool:
 
 # ---------------------------------------------------------------------------------------------- Nastavení → Pluginy
 
-def _localized_fields(p: Plugin, lang):
-    out = []
-    for f in p.fields():
-        item = {"key": f["key"], "type": f["type"], "label": localize(f.get("label", f["key"]), lang),
-                "help": localize(f.get("help"), lang)}
-        for k in ("min", "max", "step", "placeholder"):
-            if k in f:
-                item[k] = localize(f[k], lang) if k == "placeholder" else f[k]
-        if f["type"] == "select":
-            item["options"] = [{"value": o["value"], "label": localize(o.get("label", o["value"]), lang)}
-                               for o in f["options"]]
-        out.append(item)
-    return out
-
-
 def _status(pid, run, fresh, st) -> str:
     """Stav pluginu pro Nastavení (viz docs/plugins.md, „Stavy pluginu“)."""
     enabled = bool(st.get("enabled"))
@@ -938,14 +842,6 @@ def info(lang=None) -> dict:
         st = state.get(pid, {})
         status = _status(pid, run, fresh, st)
         m = p.manifest
-        fields = _localized_fields(p, lang) if m else []
-        has_secret = {}
-        for f in fields:
-            if f["type"] == "password":
-                try:
-                    has_secret[f["key"]] = bool(get_secret(pid, "setting:" + f["key"]))
-                except PluginError:
-                    has_secret[f["key"]] = False
         live = run if run is not None and run.state == "loaded" else None
         error = fresh.error if fresh is not None and fresh.state == "invalid" else (run.error if run else None)
         items.append({
@@ -954,9 +850,7 @@ def info(lang=None) -> dict:
             "homepage": str(m.get("homepage", "")), "enabled": bool(st.get("enabled")), "state": status,
             "note": st.get("note"), "error": error,
             "status": ({"text": live.status[0], "level": live.status[1]} if live and live.status else None),
-            "fields": fields, "values": p.values() if m else {}, "secrets": has_secret,
-            "actions": [{"id": a["id"], "label": localize(a.get("label", a["id"]), lang)}
-                        for a in live.manifest.get("actions", []) if a["id"] in live.actions] if live else [],
+            "has_page": status == "loaded" and bool(live.page_html),
         })
     staged = [e.get("target") for e in staged_changes()]
     return {"plugins": items, "safe_mode": _safe_mode, "folder": str(PLUGINS_DIR), "api_version": API_VERSION,
@@ -977,54 +871,26 @@ def set_enabled(plugin_id, enabled: bool):
         _update_state(plugin_id, enabled=False, note=None)
 
 
-def save_settings(plugin_id, values: dict):
-    """Uloží nastavení z formuláře v Nastavení. Prázdné heslo = beze změny."""
-    folder = PLUGINS_DIR / plugin_id
-    if not ID_RE.match(plugin_id or "") or not folder.is_dir():
-        raise PluginError("not found")
+def _page_plugin(plugin_id):
     with _lock:
         p = _plugins.get(plugin_id)
-    if p is None or not p.manifest:
-        p = Plugin(folder)
-        p.manifest = read_manifest(folder)
-    fields = {f["key"]: f for f in p.fields()}
-    clean, secret = {}, {}
-    for k, v in (values or {}).items():
-        f = fields.get(k)
-        if f is None:
-            continue
-        if f["type"] == "password":
-            if v:
-                secret[k] = str(v)
-        else:
-            clean[k] = _coerce(f, v)
-    for k, v in secret.items():
-        set_secret(plugin_id, "setting:" + k, v)
-    with _lock:
-        settings = dict(load_state().get(plugin_id, {}).get("settings", {}), **clean)
-        _update_state(plugin_id, settings=settings)
-    if p.state == "loaded":
-        emit_to(p, "config_changed", values=p.values(), changed=sorted(set(clean) | set(secret)))
-    return p.values()
-
-
-def run_action(plugin_id, action_id):
-    """Tlačítko pluginu: obsluha běží na pozadí, vrácený text (nebo chyba) se ukáže jako hlášení."""
-    with _lock:
-        p = _plugins.get(plugin_id)
-    if p is None or p.state != "loaded" or action_id not in p.actions:
+    if not p or p.state != "loaded" or not p.page_html or not load_state().get(plugin_id, {}).get("enabled"):
         raise PluginError("not available")
-    fn = p.actions[action_id]
+    return p
 
-    def run():
-        try:
-            result = fn()
-        except Exception as e:
-            p.fail(f"action {action_id}", e)
-            if p.ctx:
-                p.ctx.notify(f"{localize(p.manifest.get('name'))}: {e}", error=True)
-            return
-        if result and p.ctx:
-            p.ctx.notify(str(result))
 
-    p.post(run)
+def settings_page(plugin_id):
+    return _page_plugin(plugin_id).page_html
+
+
+def page_message(plugin_id, message):
+    p = _page_plugin(plugin_id)
+    if not p.page_handler:
+        raise PluginError("not available")
+    try:
+        return p.page_handler(message)
+    except Rejected:
+        raise
+    except Exception as e:
+        p.fail("settings_page", e)
+        raise Rejected(str(e)) from e

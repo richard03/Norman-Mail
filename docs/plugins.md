@@ -102,21 +102,7 @@ plugins/
   "author": "Jan Novák",
   "homepage": "https://example.org/norman-sync",
   "description": {"en": "Synchronizes settings and the database between computers.",
-                  "cs": "Synchronizuje nastavení a databázi mezi počítači."},
-  "settings": [
-    {"key": "url", "type": "text", "label": {"en": "Server address", "cs": "Adresa serveru"},
-     "placeholder": "https://…", "help": {"en": "WebDAV folder", "cs": "Složka WebDAV"}},
-    {"key": "password", "type": "password", "label": {"en": "Password", "cs": "Heslo"}},
-    {"key": "interval", "type": "number", "min": 5, "max": 1440, "default": 15,
-     "label": {"en": "Upload every (minutes)", "cs": "Odesílat každých (minut)"}},
-    {"key": "on_exit", "type": "checkbox", "default": true,
-     "label": {"en": "Upload when the app closes", "cs": "Odeslat při zavření aplikace"}},
-    {"key": "mode", "type": "select", "default": "newer", "label": "Conflicts",
-     "options": [{"value": "newer", "label": "Keep newer"}, {"value": "local", "label": "Keep this computer"}]}
-  ],
-  "actions": [
-    {"id": "sync_now", "label": {"en": "Synchronize now", "cs": "Synchronizovat teď"}}
-  ]
+                  "cs": "Synchronizuje nastavení a databázi mezi počítači."}
 }
 ```
 
@@ -128,10 +114,8 @@ plugins/
 | `api` | ne | Verze rozhraní, pro kterou je plugin napsaný (výchozí 1). Plugin s vyšší verzí, než aplikace zná, se nenačte. |
 | `min_app_version` | ne | Nejnižší verze Norman Mail (`X.Y.Z`). |
 | `author`, `description`, `homepage` | ne | Zobrazí se v Nastavení. `homepage` musí začínat `http://` nebo `https://`. |
-| `settings` | ne | Formulář nastavení ([Nastavení a tlačítka](#nastavení-a-tlačítka)). |
-| `actions` | ne | Tlačítka v Nastavení. |
 
-Texty (`name`, `description`, `author`, `label`, `help`, `placeholder`) jsou buď řetězec, nebo slovník
+Texty (`name`, `description`, `author`) jsou buď řetězec, nebo slovník
 `{kód jazyka: text}`. Použije se jazyk aplikace, pak angličtina, pak první uvedený jazyk. Rozhraní vkládá texty
 vždy jako prostý text, HTML se neprovede.
 
@@ -144,11 +128,6 @@ def setup(ctx):
     @ctx.on("ready")
     def ready(event):
         ctx.set_status("Připraveno")
-
-    @ctx.action("sync_now")
-    def sync_now():
-        ...
-        return "Synchronizace dokončena"   # ukáže se uživateli
 ```
 
 `plugin.py` se načítá jako balíček, takže další soubory pluginu importujete relativně (`from . import webdav`,
@@ -168,7 +147,7 @@ spuštění aplikace
  ├─ načtení jádra (databáze, účty, jazyk)
  ├─ událost "ready"            ← databáze je otevřená, synchronizace ještě neběží (nejvýš 60 s)
  ├─ synchronizace a okno aplikace
- │    └─ události, filtry, akce, časovače…
+ │    └─ události, filtry, časovače…
  └─ zavření okna
       ├─ odeslání čekajících zpráv
       ├─ událost "shutdown"    ← databáze je stále otevřená (nejvýš 60 s na plugin)
@@ -179,7 +158,7 @@ spuštění aplikace
   serveru, které plugin po `ready` sloučí přes `ctx.import_user_data`). Okno aplikace
   v tu chvíli ještě není vidět, proto `setup` zdržuje spuštění. Síťové operace v něm omezte vlastním timeoutem.
   Po 60 s ho aplikace přestane čekat a plugin označí jako `error`.
-- **`ready`** a **`shutdown`** se volají synchronně a s limitem 60 s. Ostatní události, akce a
+- **`ready`** a **`shutdown`** se volají synchronně a s limitem 60 s. Ostatní události a
   `run_in_background` běží ve **vlastním vlákně pluginu** (jedno na plugin, postupně v pořadí, v jakém přišly).
   Pomalý plugin tak nebrzdí aplikaci ani ostatní pluginy.
 - **Časovače** (`ctx.every`) mají každý své vlákno a zastaví se při ukončení aplikace.
@@ -210,22 +189,21 @@ spuštění aplikace
 |---|---|
 | `ctx.on(event, fn)` / `@ctx.on(event)` | obsluha [události](#události), `fn(event)` |
 | `ctx.filter(name, fn)` / `@ctx.filter(name)` | [filtr](#filtry), `fn(value, event)` |
-| `ctx.action(id, fn)` / `@ctx.action(id)` | obsluha tlačítka z `actions` v manifestu, `fn()`; vrácený řetězec se ukáže uživateli |
+| `ctx.settings_page(html, handler=None)` | [vlastní obsah nastavení](#nastavení-a-tlačítka) a volitelná obsluha zpráv |
 
-Neznámá událost, filtr nebo akce, která není v manifestu, vyvolá `ctx.PluginError`.
+Neznámá událost nebo filtr vyvolá `ctx.PluginError`.
 
 ### Nastavení a tajné údaje
 
 | Metoda | Popis |
 |---|---|
-| `ctx.settings` | slovník hodnot nastavení z formuláře (bez polí `password`), doplněný o výchozí hodnoty |
-| `ctx.setting(key, default=None)` | jedna hodnota, i pole typu `password` |
-| `ctx.set_setting(key, value)` | změna hodnoty z kódu (klíč musí být v manifestu) |
+| `ctx.settings` | slovník hodnot uložených přes `set_setting` |
+| `ctx.setting(key, default=None)` | jedna hodnota nebo zadaná výchozí hodnota |
+| `ctx.set_setting(key, value)` | uloží hodnotu JSON na tomto počítači pod řetězcovým klíčem |
 | `ctx.get_secret(name)` / `set_secret(name, value)` / `delete_secret(name)` | tajné údaje pluginu (tokeny, klíče) |
 
 Tajné údaje se ukládají do systémové klíčenky (Správce pověření Windows / Klíčenka macOS, služba
-`NormanMail-plugin-<id>`). Bez funkční klíčenky jdou do `data_dir/secrets.json`. Pole nastavení typu `password`
-jsou tajné údaje se jménem `setting:<key>`.
+`NormanMail-plugin-<id>`). Bez funkční klíčenky jdou do `data_dir/secrets.json`.
 
 ### Hlášení
 
@@ -278,7 +256,7 @@ Obsluha dostane jeden argument `event` s údaji jako atributy (`event.account_id
 | `api_call` | jakákoli úspěšná změna přes rozhraní aplikace (POST / PUT / DELETE na `/api/…`, kromě `/api/plugins…`): pravidla, složky, ToDo, přesuny zpráv, nastavení… | `method`, `path`, `status` |
 | `messages_stored` | synchronizace uložila do databáze zprávy, které tam ještě nebyly (nové zprávy i postupně dohrávaná historie) | `account_id`, `folder`, `messages` (seznam slovníků s hlavičkami: `uid`, `subject`, `from`, `to`, `date`, `message_id`, `seen`…; **struktura není stabilní**) |
 | `sync_cycle` | skončil jeden cyklus synchronizace (zhruba každých 30 s, při dohrávání historie častěji) | `full` (bool): cyklus prošel všechny složky |
-| `config_changed` | uživatel uložil nastavení **tohoto** pluginu | `values` (hodnoty bez hesel), `changed` (seznam změněných klíčů včetně hesel) |
+
 | `user_data_changed` | změnila se uživatelská data, která se synchronizují (nastavení, účty, pravidla, ToDo, naučený filtr…), ať už přes rozhraní, nebo samotnou aplikací. Přichází po 3 s klidu, jednou za sérii změn. Import z jiného počítače ji nevyvolá. | — |
 
 Plugin pro synchronizaci pozná, že má co odeslat, podle `user_data_changed`. Na rozdíl od `api_call` zachytí
@@ -311,30 +289,58 @@ zablokovat poštu).
 
 ## Nastavení a tlačítka
 
-Plugin nemůže do rozhraní vložit vlastní HTML ani JavaScript (stránka aplikace povoluje jen vlastní skripty
-a přes rozhraní jde i přístup k poště). Formulář nastavení a tlačítka proto aplikace vykreslí sama podle
-manifestu.
+Aplikace zobrazuje název, autora, popis a přepínač. Běžící plugin může pod nimi zobrazit vlastní
+HTML pomocí `ctx.settings_page(html, handler)` v `setup`. Bez této registrace žádný formulář nevznikne.
+Tlačítka, kontrolu vstupů i okamžik a způsob uložení určuje plugin.
 
-Pole `settings[]`:
+Například soubor `settings.html` vedle `plugin.py` může obsahovat tento fragment.
 
-| Klíč | Popis |
-|---|---|
-| `key` | identifikátor (písmena, číslice, `_ . -`), unikátní |
-| `type` | `text` (výchozí), `password`, `number`, `checkbox`, `select` |
-| `label`, `help`, `placeholder` | texty |
-| `default` | výchozí hodnota (jinak `""`, `0`, `false`) |
-| `min`, `max`, `step` | u `number`; hodnota mimo rozsah se neuloží |
-| `options` | u `select`: `[{"value": "…", "label": …}]`; jiná hodnota se neuloží |
+```html
+<label>Jméno <input id="name"></label>
+<button id="save" disabled>Uložit</button>
+<output></output>
+<script>
+  const field = document.querySelector('#name');
+  const save = document.querySelector('#save');
+  const status = document.querySelector('output');
+  async function load() {
+    try {
+      field.value = await plugin.request({action: 'load'});
+      save.disabled = false;
+    } catch (e) { status.textContent = e.message; }
+  }
+  save.onclick = async () => {
+    try {
+      status.textContent = await plugin.request({action: 'save', name: field.value});
+    } catch (e) { status.textContent = e.message; }
+  };
+  load();
+</script>
+```
 
-- Hodnoty se ukládají do `plugins.json` v datové složce (patří k počítači, ne k databázi). Hesla se ukládají jako
-  tajné údaje a do rozhraní se nikdy neposílají. Prázdné pole hesla při uložení znamená *beze změny*.
-- Formulář jde vyplnit i u vypnutého pluginu, takže uživatel může plugin nastavit ještě před prvním spuštěním.
-- Po uložení dostane běžící plugin událost `config_changed`.
+V `plugin.py` obslouží zprávy funkce předaná při registraci.
 
-Tlačítka `actions[]` (`id`, `label`) se ukážou jen u běžícího pluginu, který má pro ně obsluhu
-(`ctx.action`). Obsluha běží ve vlákně pluginu. Vrácený text se ukáže jako hlášení, výjimka jako chybové
-hlášení. Průběh hlaste přes `ctx.set_status` – obrazovka pluginu se při otevřeném Nastavení obnovuje každé
-3 s.
+```python
+def setup(ctx):
+    def handle(message):
+        if message["action"] == "load":
+            return ctx.setting("name", "")
+        if message["action"] == "save" and message.get("name", "").strip():
+            ctx.set_setting("name", message["name"].strip())
+            return "Uloženo"
+        raise ctx.Rejected("Zadejte jméno.")
+
+    ctx.settings_page((ctx.plugin_dir / "settings.html").read_text("utf-8"), handle)
+```
+
+- Stránka běží v odděleném rámu bez přístupu k hlavnímu dokumentu. Styly a skripty vkládejte přímo
+  do HTML. Síťovou komunikaci provádějte v Pythonu. Uživatelská data vkládejte přes `value` nebo `textContent`.
+- `plugin.request(message)` vrací Promise. Zpráva a výsledek jsou hodnoty JSON. Výjimku
+  `ctx.Rejected` obdrží stránka jako chybu s daným textem. Statické stránce stačí samotné HTML.
+- Obsluha běží ve vlákně požadavku, více požadavků může běžet současně. Dlouhé operace předejte
+  `ctx.run_in_background`. Pravidelná aktualizace stavu stránky se nedotkne. Při odchodu se rám zruší.
+- Pro běžná data lze použít `ctx.set_setting` nebo vlastní soubory v `ctx.data_dir`. Hesla a tokeny
+  ukládejte přes `ctx.set_secret` a neposílejte je zpět do stránky.
 
 ---
 
@@ -371,7 +377,7 @@ cursor = ctx.export_user_data(out, key, since=cursor)   # jen změny od minuléh
 summary = ctx.import_user_data(incoming, key)           # sloučení dat z jiného počítače
 ```
 
-Obojí jde volat až po `ready`, nejlépe z časovače, akce nebo `run_in_background` (ne z obsluhy `ready`, ta má
+Obojí jde volat až po `ready`, nejlépe z časovače nebo `run_in_background` (ne z obsluhy `ready`, ta má
 limit 60 s).
 
 **Jak se slučuje.** Každý záznam (jedno nastavení, jedno pravidlo, jedna složka, jedno ToDo, jedna naučená
@@ -424,7 +430,7 @@ počítači liší a nevadí to. **Naučený filtr obsahuje slova ze zpráv**, s
   neposílají zpátky jako vlastní. V dalším přírůstkovém exportu ale budou, takže je dostanou i další počítače.
 
 **Klíč.** `ctx.derive_key(passphrase, salt)` odvodí klíč z hesla pro synchronizaci (scrypt, n=2^15, r=8, p=1).
-Heslo si nechte zadat do pole typu `password` v nastavení pluginu. Sůl (aspoň 8 bajtů, náhodná, např.
+Heslo z pole typu `password` uložte přes `ctx.set_secret("passphrase", heslo)`. Sůl (aspoň 8 bajtů, náhodná, např.
 `secrets.token_bytes(16)`) vytvořte jednou a uložte vedle synchronizovaných dat, aby ji našly všechny počítače.
 
 ### Výměna souborů při spuštění
@@ -462,7 +468,7 @@ def setup(ctx):
         return json.loads(state_file.read_text()) if state_file.exists() else {}
 
     def key():
-        pw = ctx.setting("passphrase")
+        pw = ctx.get_secret("passphrase")
         if not pw:
             return None
         salt = remote().read_bytes("salt")
@@ -508,11 +514,6 @@ def setup(ctx):
         safe_sync()
 
     ctx.every(5 * 60, safe_sync)                     # změny z ostatních počítačů
-
-    @ctx.action("sync_now")
-    def sync_now():
-        sync(full=True)
-        return "Synchronizováno"
 ```
 
 Na co pamatovat:
@@ -576,7 +577,7 @@ Na co pamatovat:
   `stage_file`). Technicky by mohl, protože má přístup k souborům, ale takový plugin je škodlivý.
 - Data z jiného počítače jsou pro aplikaci nedůvěryhodná: `import_user_data` je dešifruje (špatný klíč nebo
   změněný soubor se odmítne), ověří každý záznam a hesla k účtům nikdy nepošle na server, který určil soubor.
-- Do rozhraní aplikace se nedostane žádný kód pluginu. Texty z manifestu se vkládají jako prostý text a odkaz
+- Vlastní HTML běžícího pluginu se zobrazí jen v odděleném rámu. Texty z manifestu se vkládají jako prostý text a odkaz
   `homepage` se otevírá ve výchozím prohlížeči (jen `http`/`https`).
 - Data, která plugin posílá mimo počítač, musí být šifrovaná klíčem, který zná jen uživatel. `export_user_data`
   šifruje vždy. Server pro synchronizaci k obsahu přístup nemá, vidí jen velikost souborů a čas změny.

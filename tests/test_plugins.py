@@ -37,10 +37,6 @@ def setup(ctx):
         with open(ctx.data_dir / "events.txt", "a") as f:
             f.write(event.method + " " + event.path + "\\n")
 
-    @ctx.on("config_changed")
-    def config(event):
-        (ctx.data_dir / "config.json").write_text(json.dumps(event.values))
-
     @ctx.filter("before_send")
     def stamp(msg, event):
         if "blocked" in event.to:
@@ -48,24 +44,21 @@ def setup(ctx):
         msg["X-Plugin"] = event.account["email"]
         return msg
 
-    @ctx.action("hello")
-    def hello():
-        (ctx.data_dir / "action.txt").write_text(ctx.setting("token") or "")
-        return "Hello done"
+    def handle(message):
+        if message.get("save"):
+            if not message.get("url"):
+                raise ctx.Rejected("URL required")
+            ctx.set_setting("url", message["url"])
+            ctx.set_secret("token", message["token"])
+        return {"url": ctx.setting("url", "")}
+
+    ctx.settings_page("<button>Custom</button>", handle)
 '''
 
 MANIFEST = {
     "id": "basic", "name": {"en": "Basic", "cs": "Základní"}, "version": "1.0.0", "api": 1,
     "description": "Test plugin",
-    "settings": [
-        {"key": "url", "type": "text", "label": "URL", "default": "https://example.org"},
-        {"key": "token", "type": "password", "label": "Token"},
-        {"key": "interval", "type": "number", "label": "Minutes", "min": 1, "max": 60, "default": 15},
-        {"key": "auto", "type": "checkbox", "label": "Auto", "default": True},
-        {"key": "mode", "type": "select", "label": "Mode", "default": "a",
-         "options": [{"value": "a", "label": "A"}, {"value": "b", "label": {"en": "B", "cs": "Bé"}}]},
-    ],
-    "actions": [{"id": "hello", "label": {"en": "Say hello", "cs": "Pozdravit"}}],
+    "author": "Test author",
 }
 
 
@@ -130,14 +123,6 @@ class DiscoveryTest(PluginTestCase):
         self.assertIn("folder name", found["bad"].error)
         self.assertIn("plugin.py", found["nocode"].error)
         self.assertTrue(bad.exists())
-
-    def test_bad_settings_schema(self):
-        for fields in ([{"key": "a", "type": "color"}], [{"key": "a b"}], [{"key": "s", "type": "select"}],
-                       [{"key": "a"}, {"key": "a"}]):
-            with self.subTest(fields=fields):
-                self.make_plugin("schema", manifest={"name": "S", "version": "1", "settings": fields})
-                with self.assertRaises(plugins.PluginError):
-                    plugins.read_manifest(self.root / "plugins" / "schema")
 
     def test_localize(self):
         self.assertEqual(plugins.localize({"en": "Basic", "cs": "Základní"}, "cs"), "Základní")
@@ -319,30 +304,25 @@ class RuntimeTest(PluginTestCase):
         with self.assertRaises(plugins.Rejected):
             plugins.apply_filter("before_send", EmailMessage(), account={"email": "me@x.cz"}, to="blocked@x.cz")
 
-    def test_settings_secrets_and_action(self):
+    def test_custom_page(self):
         item = plugins.info("cs")["plugins"][0]
         self.assertEqual(item["name"], "Základní")
-        self.assertEqual(item["values"], {"url": "https://example.org", "interval": 15, "auto": True, "mode": "a"})
-        self.assertEqual(item["fields"][4]["options"][1]["label"], "Bé")
-        self.assertEqual(item["actions"], [{"id": "hello", "label": "Pozdravit"}])
-        values = plugins.save_settings("basic", {"url": "https://sync.example", "token": "tajne", "interval": "30",
-                                                 "auto": False, "mode": "b", "unknown": 1})
-        self.assertEqual(values, {"url": "https://sync.example", "interval": 30, "auto": False, "mode": "b"})
-        self.assertNotIn("tajne", plugins.STATE_FILE.read_text())  # heslo jen mezi tajnými údaji
-        self.assertTrue(plugins.info("en")["plugins"][0]["secrets"]["token"])
-        cfg = self.data() / "config.json"
-        self.assertTrue(wait_for(cfg.exists))
-        self.assertEqual(json.loads(cfg.read_text())["mode"], "b")
-        plugins.save_settings("basic", {"token": ""})  # prázdné heslo = beze změny
-        plugins.run_action("basic", "hello")
-        self.assertTrue(wait_for(lambda: self.app.notices))
-        self.assertEqual((self.data() / "action.txt").read_text(), "tajne")
-        self.assertEqual(self.app.notices, [("Hello done", "info")])
-        for bad in ({"interval": "0"}, {"interval": "x"}, {"mode": "c"}):
-            with self.subTest(bad=bad), self.assertRaises(plugins.PluginError):
-                plugins.save_settings("basic", bad)
+        self.assertEqual(item["author"], "Test author")
+        self.assertTrue(item["has_page"])
+        self.assertNotIn("values", item)
+        self.assertEqual(plugins.settings_page("basic"), "<button>Custom</button>")
+        self.assertEqual(plugins.page_message("basic", {}), {"url": ""})
+        plugins.page_message("basic", {"save": True, "url": "https://sync.example", "token": "tajne"})
+        self.assertEqual(plugins.page_message("basic", {}), {"url": "https://sync.example"})
+        self.assertNotIn("tajne", plugins.STATE_FILE.read_text())
+        self.assertEqual(plugins._plugins["basic"].ctx.get_secret("token"), "tajne")
+
+    def test_static_page(self):
+        ctx = plugins._plugins["basic"].ctx
+        ctx.settings_page("<p>Info</p>")
+        self.assertEqual(plugins.settings_page("basic"), "<p>Info</p>")
         with self.assertRaises(plugins.PluginError):
-            plugins.run_action("basic", "missing")
+            plugins.page_message("basic", {})
 
     def test_disable_needs_restart(self):
         plugins.set_enabled("basic", False)
@@ -358,12 +338,12 @@ class RuntimeTest(PluginTestCase):
         self.assertTrue(wait_for(lambda: quit_fn.called))
         plugins.shutdown()
 
-    def test_unknown_event_is_rejected(self):
+    def test_invalid_registrations_are_rejected(self):
         ctx = plugins._plugins["basic"].ctx
         with self.assertRaises(plugins.PluginError):
             ctx.on("no_such_event", lambda e: None)
         with self.assertRaises(plugins.PluginError):
-            ctx.action("undeclared", lambda: None)
+            ctx.settings_page("html", "invalid")
 
 
 class StagingTest(PluginTestCase):
@@ -443,19 +423,35 @@ class ApiTest(PluginTestCase):
         r = self.client.open(path, method=method, json=body, headers={"X-Mailer": "1"})
         return r.status_code, r.get_json()
 
+    def test_plugin_frame_policy(self):
+        for name in ("index", "plugin"):
+            with self.client.get(f"/static/{name}.html") as response:
+                self.assertEqual(response.status_code, 200)
+                policy = response.headers["Content-Security-Policy"]
+                if name == "plugin":
+                    self.assertIn("frame-ancestors 'self'", policy)
+                    self.assertIn(b"default-src 'none'", response.data)
+                else:
+                    self.assertIn("script-src 'self'", policy)
+
     def test_list_enable_and_settings(self):
         status, data = self.call("GET", "/api/plugins")
         self.assertEqual(status, 200)
         self.assertEqual([(p["id"], p["state"]) for p in data["plugins"]], [("basic", "disabled")])
         status, data = self.call("PUT", "/api/plugins/basic", {"enabled": True})
         self.assertEqual((status, data["plugins"][0]["state"], data["restart_needed"]), (200, "pending", True))
-        status, data = self.call("PUT", "/api/plugins/basic/settings", {"values": {"interval": 5}})
-        self.assertEqual(data["plugins"][0]["values"]["interval"], 5)
-        status, data = self.call("PUT", "/api/plugins/basic/settings", {"values": {"interval": 500}})
-        self.assertEqual(status, 400)
+        path = "/api/plugins/basic/page"
+        self.assertFalse(data["plugins"][0]["has_page"])
+        self.assertEqual(self.call("GET", path)[0], 404)
+        plugins.startup(safe_mode=False)
+        plugins.ready(self.app_module)
+        self.assertEqual(self.call("GET", path), (200, {"html": "<button>Custom</button>"}))
+        self.assertEqual(self.call("POST", path, {"message": {}}), (200, {"result": {"url": ""}}))
+        self.assertEqual(self.call("POST", path, {"message": {"save": True}}), (400, {"error": "URL required"}))
+        plugins.set_enabled("basic", False)
+        self.assertEqual(self.call("POST", path, {"message": {}})[0], 404)
         self.assertEqual(self.call("PUT", "/api/plugins/missing", {"enabled": True})[0], 404)
         self.assertEqual(self.call("PUT", "/api/plugins/..%2Fx", {"enabled": True})[0], 404)
-        self.assertEqual(self.call("POST", "/api/plugins/basic/actions/hello")[0], 404)  # neběží
 
     def test_api_calls_reach_plugins(self):
         plugins.set_enabled("basic", True)

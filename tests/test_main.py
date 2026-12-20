@@ -35,6 +35,8 @@ class NavigationTest(unittest.TestCase):
         self.assertTrue(main.navigation_allowed("about:blank"))
         self.assertFalse(main.navigation_allowed("https://mailer-app.example.evil.com/"))
         self.assertTrue(main.frame_navigation_allowed("about:srcdoc"))
+        self.assertTrue(main.frame_navigation_allowed(main.APP_PREFIX + "plugin.html"))
+        self.assertFalse(main.frame_navigation_allowed("https://example.org/plugin.html"))
         self.assertFalse(main.frame_navigation_allowed(main.APP_URL))
 
     def test_guard_cancels(self):

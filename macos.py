@@ -218,7 +218,7 @@ def install(static_dir, host, navigation_allowed, frame_navigation_allowed, safe
 
     class NormanMailBrowserDelegate(base_delegate):
         def webView_decidePolicyForNavigationAction_decisionHandler_(self, webview, action, decision):
-            """Hlavní okno smí zobrazovat jen aplikaci, rámec zprávy jen vložené HTML (jako NavigationStarting /
+            """Hlavní okno smí zobrazovat jen aplikaci, rámce jen vložené HTML a stránku pluginu (jako NavigationStarting /
             FrameNavigationStarting ve WebView2). Nové okno (target="_blank") řeší createWebView: odkaz se
             otevře v prohlížeči."""
             try:

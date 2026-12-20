@@ -151,8 +151,8 @@ def navigation_allowed(uri: str) -> bool:
 
 
 def frame_navigation_allowed(uri: str) -> bool:
-    """Rámec zprávy smí obsahovat jen vložené HTML (srcdoc), nikdy cizí stránku (odkaz s target="_self")."""
-    return uri in ("about:srcdoc", "about:blank")
+    """Vedle vložených zpráv povolíme jen místní rámec nastavení pluginu."""
+    return uri in ("about:srcdoc", "about:blank", APP_PREFIX + "plugin.html")
 
 
 def _guard(check):
