@@ -368,6 +368,26 @@ class AccountSyncTest(unittest.TestCase):
         self.assertEqual(b.deleted, ["b1"])
         self.assertEqual(b.rows("SELECT COUNT(*) FROM snoozes"), [(0,)])
 
+    def test_changed_login_moves_folders_and_snoozes_to_new_account(self):
+        # jiné přihlašovací jméno = jiný odkaz účtu: druhý počítač starý účet smaže a založí nový; složky aplikace
+        # a odložení, které na účet odkazují, musí přejít na nový (i při přírůstkovém exportu)
+        a, b = Machine("a1"), Machine("b1")
+        a.db.create_user_folder("Faktury", "a1", "Invoices", False, False)
+        a.db.create_user_folder("Ostatní", None, "Other", False, False)
+        a.db.add_snooze("a1", "INBOX", 7, "<7@x>", 2_000_000_000)
+        _, cursor = a.export()
+        b.pull(a)
+        a.store.save("a1", {**ACC, "username": "eva"})
+        path, _ = a.export(since=cursor)
+        summary = b.db.usersync.import_(path, SYNC_KEY, b.api)
+        self.assertEqual(summary["skipped"], [])
+        self.assertEqual(b.deleted, ["b1"])
+        (acc,) = b.store.accounts
+        self.assertEqual(acc["username"], "eva")
+        self.assertEqual(b.rows("SELECT name, account_id FROM user_folders ORDER BY name"),
+                         [("Faktury", acc["id"]), ("Ostatní", None)])
+        self.assertEqual(b.rows("SELECT account_id, uid FROM snoozes"), [(acc["id"], 7)])
+
     def test_oauth_account_always_uses_gmail_servers(self):
         import google_oauth
         acc = usersync._account({**ACC, "auth": "oauth2", "imap_host": "imap.attacker.example"})

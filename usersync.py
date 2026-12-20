@@ -133,6 +133,7 @@ class UserSync:
     def __init__(self, database):
         self.db = database
         self.on_changed = None        # zavolá se po chvíli klidu po místní změně (událost pro pluginy)
+        self._store = None            # účty (attach_store)
         self._timer = None
         c = database._conn
         with database._lock:
@@ -220,6 +221,7 @@ class UserSync:
     def attach_store(self, store):
         """Účty (accounts.json): hlášení změn ze store a jednorázové doplnění stávajících účtů."""
         store.on_change = self._accounts_changed
+        self._store = store
         with self.db._lock:
             c = self.db._conn
             if not c.execute("SELECT 1 FROM ud.user_meta WHERE key='backfill:accounts'").fetchone():
@@ -230,9 +232,23 @@ class UserSync:
     def _accounts_changed(self, removed, present):
         """Změna účtů uživatelem (import účty mění přes apply_synced / delete(synced=True), ty se nehlásí)."""
         with self.db._lock:
+            c = self.db._conn
             for ref, deleted in [(r, 1) for r in removed] + [(r, 0) for r in present]:
-                self.db._conn.execute("INSERT OR REPLACE INTO sync_state(section, key, stamp, deleted) "
-                                      "VALUES('accounts', ?, ?, ?)", (ref, self._stamp(), deleted))
+                c.execute("INSERT OR REPLACE INTO sync_state(section, key, stamp, deleted) "
+                          "VALUES('accounts', ?, ?, ?)", (ref, self._stamp(), deleted))
+            if not (removed and present):
+                return
+            # změnil se odkaz účtu (přihlašovací jméno / IMAP server): jiné počítače starý účet smažou a založí
+            # nový, takže jim záznamy, které na účet odkazují, musí přijít znovu s novým odkazem – jinak by
+            # složky aplikace dál mířily na smazaný účet
+            ids = [a["id"] for a in self._store.list_public() if store_module.account_ref(a) in present]
+            put = ("INSERT INTO sync_state(section, key, stamp, deleted) SELECT {sec}, {key}, nm_sync_stamp(), 0 "
+                   "FROM {table} WHERE account_id=? ON CONFLICT(section, key) DO UPDATE SET stamp=excluded.stamp, "
+                   "deleted=excluded.deleted")
+            for acc_id in ids:
+                c.execute(put.format(sec="'user_folders'", key="name", table="user_folders"), (acc_id,))
+                c.execute(put.format(sec="'snoozes'", key="json_array(account_id, folder, uid)", table="snoozes"),
+                          (acc_id,))
 
     # -------------------------------------------------------------- export
 
