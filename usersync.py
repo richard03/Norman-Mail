@@ -269,20 +269,25 @@ class UserSync:
 
     # -------------------------------------------------------------- export
 
-    def export(self, dest, key, accounts, since=None, app_version="") -> str:
+    def export(self, dest, key, accounts, since=None, app_version="", sections=None) -> str:
         """Zapíše do souboru dest (zašifrovaného klíčem key, 32 bajtů) záznamy změněné po kurzoru since
         (None = všechny, včetně náhrobků). Vrací kurzor pro příští přírůstkový export."""
         if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
             raise SyncError("key must be 32 bytes")
         if since is not None and (not isinstance(since, str) or not STAMP_RE.match(since)):
             raise SyncError("since must be a cursor returned by export")
+        sections = tuple(SECTIONS if sections is None else sections)
+        if not sections or any(s not in SECTIONS for s in sections):
+            raise SyncError("sections must contain known user data groups")
         ref_of = {a["id"]: store_module.account_ref(a) for a in accounts}
         by_ref = {store_module.account_ref(a): a for a in accounts}
         out = []
         with self.db._lock:
             c = self.db._conn
-            rows = c.execute("SELECT section, key, stamp, deleted, weak FROM sync_state WHERE stamp > ? ORDER BY stamp",
-                             (since or "",)).fetchall()
+            marks = ",".join("?" for _ in sections)
+            rows = c.execute(f"SELECT section, key, stamp, deleted, weak FROM sync_state "
+                             f"WHERE stamp > ? AND section IN ({marks}) ORDER BY stamp",
+                             (since or "", *sections)).fetchall()
             folders = {str(r[0]): r[1] for r in c.execute("SELECT id, name FROM user_folders")}
             for section, local_key, stamp, deleted, weak in rows:
                 try:
@@ -364,16 +369,20 @@ class UserSync:
 
     # -------------------------------------------------------------- import
 
-    def import_(self, src, key, accounts_api) -> dict:
+    def import_(self, src, key, accounts_api, sections=None) -> dict:
         """Sloučí záznamy ze souboru src (zašifrovaného klíčem key). accounts_api: objekt aplikace se store
         a funkcemi account_saved(id) / account_deleted(id). Vrací souhrn (viz docs/plugins.md)."""
+        sections = tuple(SECTIONS if sections is None else sections)
+        if not sections or any(s not in SECTIONS for s in sections):
+            raise SyncError("sections must contain known user data groups")
+        allowed = set(sections)
         header, records = _read_file(Path(src), key)
         limit = f"{int(time.time() * 1000) + FUTURE:013d}"
         summary = {"applied": 0, "unchanged": 0, "skipped": [], "device": header.get("device"),
                    "app_version": header.get("app_version")}
         by_section = {s: [] for s in SECTIONS}
         for section, gkey, stamp, deleted, value, weak in records:
-            if section not in by_section:
+            if section not in by_section or section not in allowed:
                 continue  # sekce z novější verze aplikace
             if not (isinstance(gkey, str) and isinstance(stamp, str) and STAMP_RE.match(stamp) and stamp[:13] <= limit):
                 summary["skipped"].append({"section": section, "key": gkey, "reason": "invalid stamp"})

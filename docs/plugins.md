@@ -28,10 +28,31 @@ Manifesty starých Python pluginů se v seznamu zobrazí jako starší formát. 
 | `ui.status` | `status`: zobrazí stav v detailu pluginu. |
 | `ui.notifications` | `notify`: zobrazí oznámení v aplikaci. |
 | `plugin.settings` | Deklaruje vlastní textová pole a dovolí jejich využití v podmínkách. Nastavení jiných pluginů zůstává oddělené. |
+| `user_data.export.<skupina>` / `user_data.import.<skupina>` | Hostitelská capability může vytvořit nebo sloučit zašifrovaný balík jen pro výslovně schválené skupiny. |
+| `network.https` | Hostitelská capability může posílat omezené HTTPS požadavky na přesné originy uvedené v `network_origins`. Přesměrování se odmítají. |
+| `plugin.secrets` | Hostitelská capability ukládá tajné hodnoty do odděleného prostoru pluginu v systémové klíčence. |
 
 Události `ready` a `shutdown` jsou dostupné bez oprávnění a nepředávají žádné údaje. Každá akce v nich stále potřebuje své oprávnění.
 
-DSL neposkytuje přímé čtení ani zápis souborů, databází nebo klíčenky, síťové požadavky, spouštění procesů ani vlastní HTML či JavaScript. Pluginy nemají přístup k heslům, OAuth tokenům, tělům zpráv ani přílohám. Kromě signálu změny nemají přístup k uloženým pravidlům, složkám aplikace, úkolům, tagům, odloženým zprávám, naučenému filtru ani k exportu a importu uživatelských dat. Synchronizační pluginy postavené na starém Python API proto vyžadují rozšíření nového rozhraní, aby tuto funkci mohly převzít.
+DSL neposkytuje přímé čtení ani zápis souborů, databází nebo klíčenky, spouštění procesů ani vlastní HTML či JavaScript. Pluginy nemají přístup k heslům účtů, OAuth tokenům, tělům zpráv ani přílohám. Synchronizační funkce se poskytují pouze přes hostitelskou capability, která kontroluje souhlas manifestu při každém volání. `user_data.export.<skupina>` a `user_data.import.<skupina>` jsou samostatná oprávnění pro skupiny `accounts`, `settings`, `user_folders`, `folder_rules`, `category_rules`, `spam_rules`, `todos`, `resolved`, `marks`, `snoozes` a `bayes`. Export i import zachovávají existující šifrování a pravidla slučování aplikace. `network.https` dovoluje jen GET/POST přes HTTPS na přesný origin ze statického seznamu `network_origins`; hostitel nepovolí přesměrování ani neověřenou TLS komunikaci. `plugin.secrets` odděluje klíčenku každého pluginu. Samotné JSON pravidlo tyto metody nevolá; aplikace je zpřístupňuje nativní hostitelské integraci, kterou bude synchronizační plugin používat po převodu.
+
+Příklad manifestu, který si vyžádá jen export a import nastavení a ToDo a přístup k jednomu serveru:
+
+```json
+{
+  "id": "example-sync",
+  "name": "Synchronizace",
+  "version": "1.0",
+  "format": "normanmail-rules",
+  "api": 2,
+  "permissions": [
+    "user_data.export.settings", "user_data.import.settings",
+    "user_data.export.todos", "user_data.import.todos",
+    "network.https", "plugin.secrets"
+  ],
+  "network_origins": ["https://sync.example.org"]
+}
+```
 
 ## Formát manifestu
 

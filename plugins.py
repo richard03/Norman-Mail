@@ -4,9 +4,14 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
 
-from store import DATA_DIR
+from store import DATA_DIR, KEYRING_OK, keyring
 from version import VERSION
 
 API_VERSION = 2
@@ -17,6 +22,11 @@ MAX_MANIFEST = 64 * 1024
 MAX_TEXT = 256
 ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 HEADER_RE = re.compile(r"X-[A-Za-z0-9-]{1,60}", re.IGNORECASE | re.ASCII)
+DATA_GROUPS = ("accounts", "settings", "user_folders", "folder_rules", "category_rules", "spam_rules",
+               "todos", "resolved", "marks", "snoozes", "bayes")
+MAX_PLUGIN_TRANSFER = 32 * 1024 * 1024
+MAX_PLUGIN_RESPONSE = 32 * 1024 * 1024
+MAX_PLUGIN_REQUEST = 32 * 1024 * 1024
 
 # Událost -> (oprávnění k odběru, povolená pole a případná další oprávnění k jejich čtení).
 EVENTS = {
@@ -42,7 +52,8 @@ ACTIONS = {
 PERMISSIONS = frozenset(
     {scope for scope, _ in EVENTS.values() if scope}
     | {scope for _, fields in EVENTS.values() for scope in fields.values() if scope}
-    | set(ACTIONS.values()) | {"plugin.settings"}
+    | set(ACTIONS.values()) | {"plugin.settings", "network.https", "plugin.secrets"}
+    | {f"user_data.{direction}.{section}" for direction in ("export", "import") for section in DATA_GROUPS}
 )
 
 _lock = threading.RLock()
@@ -58,6 +69,137 @@ class PluginError(Exception):
 
 class Rejected(Exception):
     """Schválené pravidlo zablokovalo odeslání."""
+
+
+class HostCapabilities:
+    """Omezené hostitelské operace pro případné nativní pluginové workflow aplikace."""
+
+    def __init__(self, plugin_id, approval):
+        self.plugin_id, self.approval = plugin_id, approval
+
+    def _plugin(self, permission=None):
+        with _lock:
+            plugin = _active.get(self.plugin_id)
+            _require(plugin is not None and plugin.digest == self.approval, "plugin is not active or approval changed")
+            if permission is not None:
+                _require(permission in plugin.scopes, f"operation requires {permission}")
+            return plugin
+
+    @staticmethod
+    def _sections(plugin, direction, sections):
+        _require(isinstance(sections, (list, tuple, set, frozenset)) and bool(sections)
+                 and all(isinstance(s, str) and s in DATA_GROUPS for s in sections), "invalid user data groups")
+        selected = tuple(dict.fromkeys(sections))
+        for section in selected:
+            _require(f"user_data.{direction}.{section}" in plugin.scopes,
+                     f"operation requires user_data.{direction}.{section}")
+        return selected
+
+    def export_user_data(self, key, sections):
+        """Returns one encrypted transfer package containing only the approved user data groups."""
+        plugin = self._plugin()
+        selected = self._sections(plugin, "export", sections)
+        app = _app
+        _require(app is not None, "application is not ready")
+        folder = DATA_DIR / "plugin-data" / self.plugin_id
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix="export-", suffix=".nmsync", dir=folder)
+        os.close(fd)
+        path = Path(name)
+        try:
+            app.database.usersync.export(path, key, app.store.list_public(), app_version=VERSION, sections=selected)
+            data = path.read_bytes()
+            _require(len(data) <= MAX_PLUGIN_TRANSFER, "user data package is too large")
+            return data
+        finally:
+            path.unlink(missing_ok=True)
+
+    def import_user_data(self, package, key, sections):
+        """Merges approved groups from an encrypted package using the application's normal conflict rules."""
+        plugin = self._plugin()
+        selected = self._sections(plugin, "import", sections)
+        _require(isinstance(package, bytes) and 0 < len(package) <= MAX_PLUGIN_TRANSFER, "invalid user data package")
+        app = _app
+        _require(app is not None, "application is not ready")
+        folder = DATA_DIR / "plugin-data" / self.plugin_id
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix="import-", suffix=".nmsync", dir=folder)
+        path = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(package)
+            return app.database.usersync.import_(path, key, app, sections=selected)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def request(self, method, url, *, headers=None, body=None, timeout=30):
+        """Makes a bounded HTTPS request to an exact manifest-approved origin; redirects are refused."""
+        plugin = self._plugin("network.https")
+        _require(isinstance(method, str) and method.upper() in ("GET", "POST"), "only GET and POST are supported")
+        parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        _require(parts is not None and parts.scheme == "https" and parts.hostname and not parts.username
+                 and not parts.password, "HTTPS URL required")
+        try:
+            origin = f"https://{parts.hostname.encode('idna').decode('ascii').lower()}"
+            if parts.port and parts.port != 443:
+                origin += f":{parts.port}"
+        except (UnicodeError, ValueError):
+            raise PluginError("invalid request URL")
+        _require(origin in plugin.network_origins, "server origin is not approved")
+        _require(not (parts.fragment), "URL fragments are not sent")
+        headers = {} if headers is None else headers
+        _require(isinstance(headers, dict) and len(headers) <= 32, "invalid request headers")
+        safe_headers = {}
+        for name, value in headers.items():
+            _require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", name)
+                     and isinstance(value, str) and len(value) <= 4096
+                     and not any(ord(c) < 32 or ord(c) == 127 for c in value), "invalid request header")
+            _require(name.lower() not in {"host", "connection", "content-length", "transfer-encoding"},
+                     "managed request header")
+            safe_headers[name] = value
+        _require(body is None or isinstance(body, bytes), "request body must be bytes")
+        _require(body is None or len(body) <= MAX_PLUGIN_REQUEST, "request body is too large")
+        _require(type(timeout) in (int, float) and 1 <= timeout <= 60, "invalid request timeout")
+        request = urllib.request.Request(url, data=body, headers=safe_headers, method=method.upper())
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, response_headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect())
+        try:
+            response = opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            if 300 <= error.code < 400:
+                error.close()
+                raise PluginError("redirects are not allowed")
+            response = error
+        with response:
+            result = response.read(MAX_PLUGIN_RESPONSE + 1)
+            _require(len(result) <= MAX_PLUGIN_RESPONSE, "server response is too large")
+            return {"status": response.status, "headers": dict(response.headers.items()), "body": result}
+
+    def set_secret(self, name, value):
+        self._plugin("plugin.secrets")
+        _require(KEYRING_OK and keyring is not None, "system credential storage is unavailable")
+        _require(isinstance(name, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", name), "invalid secret name")
+        _require(isinstance(value, str) and len(value) <= 8192, "invalid secret value")
+        keyring.set_password("NormanMail.Plugin." + self.plugin_id, name, value)
+
+    def get_secret(self, name):
+        self._plugin("plugin.secrets")
+        _require(KEYRING_OK and keyring is not None, "system credential storage is unavailable")
+        _require(isinstance(name, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", name), "invalid secret name")
+        return keyring.get_password("NormanMail.Plugin." + self.plugin_id, name)
+
+    def delete_secret(self, name):
+        self._plugin("plugin.secrets")
+        _require(KEYRING_OK and keyring is not None, "system credential storage is unavailable")
+        _require(isinstance(name, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", name), "invalid secret name")
+        try:
+            keyring.delete_password("NormanMail.Plugin." + self.plugin_id, name)
+        except keyring.errors.PasswordDeleteError:
+            pass
 
 
 def _object(pairs):
@@ -159,6 +301,7 @@ class Plugin:
         self.scopes = frozenset()
         self.options = {}
         self.settings = {}
+        self.network_origins = frozenset()
         self.rules = {}
         try:
             self._read(folder)
@@ -195,6 +338,25 @@ class Plugin:
                  and all(isinstance(s, str) and s in PERMISSIONS for s in permissions)
                  and len(set(permissions)) == len(permissions), "unknown or duplicate permission")
         scopes = frozenset(permissions)
+        origins = m.get("network_origins", [])
+        _require(isinstance(origins, list) and len(origins) <= 16
+                 and all(isinstance(x, str) for x in origins) and len(set(origins)) == len(origins),
+                 "invalid network_origins")
+        normalized_origins = set()
+        for origin in origins:
+            parts = urllib.parse.urlsplit(origin)
+            _require(parts.scheme == "https" and parts.hostname and not parts.username and not parts.password
+                     and not parts.path and not parts.query and not parts.fragment,
+                     "network origins must be HTTPS origins without a path")
+            try:
+                normalized = f"https://{parts.hostname.encode('idna').decode('ascii').lower()}"
+                if parts.port and parts.port != 443:
+                    normalized += f":{parts.port}"
+            except (UnicodeError, ValueError):
+                raise PluginError("invalid network origin")
+            _require(origin.lower().rstrip("/") == normalized, "network origin must be canonical")
+            normalized_origins.add(normalized)
+        _require(not normalized_origins or "network.https" in scopes, "network_origins require network.https")
         options = m.get("settings", {})
         _require(isinstance(options, dict) and len(options) <= 16, "invalid plugin settings")
         _require(not options or "plugin.settings" in scopes, "settings require plugin.settings")
@@ -207,7 +369,7 @@ class Plugin:
         _require(isinstance(rules, list) and len(rules) <= 64, "invalid rules")
         for rule in rules:
             _validate_rule(rule, scopes, options)
-        self.scopes, self.options = scopes, options
+        self.scopes, self.options, self.network_origins = scopes, options, frozenset(normalized_origins)
         for rule in rules:
             self.rules.setdefault(rule["event"], []).append(rule)
         # Schvalují se stejné bajty, ze kterých vznikla pravidla. Jiné soubory se nevyhodnocují.
@@ -410,6 +572,14 @@ def info(lang=None):
 def statuses():
     with _lock:
         return {pid: plugin.status for pid, plugin in _active.items() if plugin.status}
+
+
+def host_capabilities(plugin_id, approval):
+    """Returns a permission-checking host capability for an active, approved manifest."""
+    with _lock:
+        plugin = _active.get(plugin_id)
+        _require(plugin is not None and plugin.digest == approval, "plugin is not active or approval changed")
+    return HostCapabilities(plugin_id, approval)
 
 
 def set_enabled(plugin_id, enabled, approval=None):
