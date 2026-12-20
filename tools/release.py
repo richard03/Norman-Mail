@@ -21,7 +21,14 @@ Verze pro macOS (na Macu, až po vydání pro Windows; soukromý klíč zkopíru
   dist/latest-macos-<arch>.json a přes gh je přidá do už existujícího release vX.Y.Z. Pro Apple Silicon
   i Intel spusťte zvlášť na každé architektuře (nebo s Pythonem pro x86_64 pod Rosettou).
 
-Vydání pro Windows i macOS najednou (uživatelé ho uvidí, až bude kompletní):
+Vydání přes GitHub Actions (.github/workflows/release.yml) – doporučený postup:
+    git tag -a v1.2.3 -F poznamky.txt        (poznámky k vydání = text anotovaného tagu)
+    git push origin v1.2.3
+  Workflow sestaví Windows, macOS arm64 a x86_64, spustí testy a po schválení (environment „release“)
+  vše podepíše klíčem ze secretu RELEASE_KEY a založí koncept vydání (tools/release.py --ci dist).
+  Zveřejnění: tools/release.py --publish, nebo tlačítko Publish release na GitHubu.
+
+Ruční vydání pro Windows i macOS najednou (uživatelé ho uvidí, až bude kompletní):
     .venv\\Scripts\\python tools\\release.py --draft --notes-file poznamky.txt     (Windows: tag + koncept)
     .venv/bin/python tools/release.py --macos --notes-file poznamky.txt           (Mac: arm64, pak x86_64)
     .venv\\Scripts\\python tools\\release.py --publish                             (zkontroluje soubory a zveřejní)
@@ -143,6 +150,47 @@ def publish(tag, allow_missing):
     print("Zveřejněno:", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
 
 
+def release_ci(dist: Path, tag: str, notes: str, secret: bytes):
+    """GitHub Actions: soubory všech platforem z dist podepíše a založí z nich koncept vydání tag.
+    Tag (vX.Y.Z) už existuje (workflow ho spustil) a musí odpovídat VERSION ve version.py."""
+    ref = os.environ.get("GITHUB_REF_NAME", "")
+    if ref != tag:
+        die(f"Workflow běží pro {ref or '(žádný tag)'}, ale version.py má verzi {VERSION} ({tag}).")
+    assets = {updater.ASSET: updater.MANIFEST}
+    for arch in ("arm64", "x86_64"):
+        assets[f"NormanMail-macOS-{arch}.zip"] = f"latest-macos-{arch}.json"
+    missing = [a for a in assets if not (dist / a).is_file()]
+    if missing:
+        die("Chybí sestavené soubory: " + ", ".join(missing))
+    files = []
+    for asset, man in assets.items():
+        body = manifest(dist / asset, notes)
+        sig = ed25519.sign(secret, body)
+        if not ed25519.verify(updater.PUBLIC_KEY, body, sig):
+            die("Podpis nejde ověřit.")
+        (dist / man).write_bytes(body)
+        (dist / (man + ".sig")).write_text(sig.hex() + "\n", "ascii")
+        files += [str(dist / n) for n in (asset, man, man + ".sig")]
+        print(man, "→", json.loads(body)["sha256"])
+    files += [str(p) for p in sorted((ROOT / "languages").glob("*.yaml")) if not p.name.startswith("_")]
+    template = dist / TEMPLATE
+    template.write_text((ROOT / "static" / "i18n" / "en.yaml").read_text("utf-8"), "utf-8")
+    files.append(str(template))
+    gh = find_gh() or die("GitHub CLI (gh) není k dispozici.")
+    view = subprocess.run([gh, "release", "view", tag, "--repo", updater.REPO, "--json", "isDraft"],
+                          cwd=ROOT, capture_output=True, text=True)
+    if view.returncode == 0:
+        if not json.loads(view.stdout)["isDraft"]:
+            die(f"Vydání {tag} už je zveřejněné – nic se nenahrává.")
+        subprocess.run([gh, "release", "upload", tag, *files, "--repo", updater.REPO, "--clobber"],
+                       cwd=ROOT, check=True)
+    else:
+        subprocess.run([gh, "release", "create", tag, *files, "--repo", updater.REPO, "--draft", "--verify-tag",
+                        "--title", f"Norman Mail {VERSION}", "--notes", notes or f"Norman Mail {VERSION}"],
+                       cwd=ROOT, check=True)
+    print("Koncept vydání (zatím neveřejný):", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
+
+
 def build_macos():
     subprocess.run(["./build.command"], cwd=ROOT, check=True)
 
@@ -193,6 +241,8 @@ def main():
                     help="založit vydání jako koncept (pushne tag, zveřejní se až přes --publish)")
     ap.add_argument("--publish", action="store_true", help="zveřejnit koncept vydání se všemi platformami")
     ap.add_argument("--allow-missing", action="store_true", help="s --publish: zveřejnit i bez některé platformy")
+    ap.add_argument("--ci", metavar="DIST", help="GitHub Actions: podepsat sestavené soubory všech platforem "
+                                                 "ve složce DIST a založit z nich koncept vydání")
     args = ap.parse_args()
     if args.genkey:
         return genkey()
@@ -202,6 +252,8 @@ def main():
         return publish(tag, args.allow_missing)
     notes = Path(args.notes_file).read_text("utf-8").strip() if args.notes_file else args.notes.strip()
     secret = load_key()
+    if args.ci:
+        return release_ci(Path(args.ci), tag, notes, secret)
     if args.macos:
         return release_macos(args, tag, notes, secret)
     if not args.allow_dirty:

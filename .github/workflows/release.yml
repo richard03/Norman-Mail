@@ -1,0 +1,149 @@
+# Vydání nové verze: sestavení pro Windows a macOS (Apple Silicon i Intel), testy, podpis a koncept vydání.
+#
+#   1. Zvyšte VERSION ve version.py, commitněte a pushněte do main.
+#   2. Poznámky k vydání (ukážou se v aplikaci) napište do anotovaného tagu:
+#        git tag -a v1.2.3 -F poznamky.txt && git push origin v1.2.3
+#   3. Schvalte běh v GitHubu (environment „release“): jednou pro sestavení, podruhé pro podpis.
+#   4. Koncept zkontrolujte a zveřejněte (Publish release, nebo tools/release.py --publish).
+# Zkouška bez vydání: Actions → Vydání → Run workflow (jen sestavení a testy, úloha sign se přeskočí).
+#
+# Secrety (Settings → Environments → release): RELEASE_KEY (obsah release_key, 64 hex znaků) a
+# GOOGLE_CLIENT_JSON (obsah google_client.json). Klíč dostane jen krok „Podpis“ v úloze sign.
+name: Vydání
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:   # ručně (Actions → Vydání → Run workflow): jen sestavení a testy, bez podpisu a vydání
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: OAuth klient Googlu
+        shell: bash
+        env:
+          GOOGLE_CLIENT_JSON: ${{ secrets.GOOGLE_CLIENT_JSON }}
+        run: |
+          printf '%s' "$GOOGLE_CLIENT_JSON" > "$RUNNER_TEMP/google_client.json"
+          echo "NORMANMAIL_GOOGLE_CLIENT=$RUNNER_TEMP/google_client.json" >> "$GITHUB_ENV"
+      - name: Sestavení
+        shell: bash
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python -m pip install -q --require-hashes -r requirements.txt -r requirements-build.txt
+          .venv/Scripts/python -c "import google_client as g, sys; sys.exit(0 if g.parse_client(g.build_client_file().read_text('utf-8')) else 'Neplatný GOOGLE_CLIENT_JSON')"
+          .venv/Scripts/pyinstaller --noconfirm --clean NormanMail.spec
+      - name: Testy
+        shell: bash
+        env:
+          MAILER_DATA: ${{ runner.temp }}/test-data
+        run: .venv/Scripts/python -m unittest discover -s tests
+      - name: Úklid
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/google_client.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist/NormanMail.exe
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15        # Apple Silicon (arm64)
+            arch: arm64
+          - runner: macos-15-intel  # Intel (x86_64)
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.13"
+      - name: OAuth klient Googlu
+        env:
+          GOOGLE_CLIENT_JSON: ${{ secrets.GOOGLE_CLIENT_JSON }}
+        run: |
+          printf '%s' "$GOOGLE_CLIENT_JSON" > "$RUNNER_TEMP/google_client.json"
+          echo "NORMANMAIL_GOOGLE_CLIENT=$RUNNER_TEMP/google_client.json" >> "$GITHUB_ENV"
+      - name: Sestavení
+        env:
+          NORMANMAIL_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          test "$(python -c 'import platform; print(platform.machine())')" = "${{ matrix.arch }}"
+          ./build.command
+          test -f "dist/NormanMail-macOS-${{ matrix.arch }}.zip"
+      - name: Testy
+        env:
+          MAILER_DATA: ${{ runner.temp }}/test-data
+        run: .venv/bin/python -m unittest discover -s tests
+      - name: Úklid
+        if: always()
+        run: rm -f "$RUNNER_TEMP/google_client.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/NormanMail-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  sign:
+    needs: [windows, macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write   # založení konceptu vydání a nahrání souborů
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Kontrola tagu
+        run: |
+          # anotace tagu (checkout ji nemusí zachovat) = poznámky k vydání
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "Tag $GITHUB_REF_NAME neukazuje na commit z main – nepodepisuji."; exit 1; }
+          if [ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag ]; then
+            git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents)' | sed '/-----BEGIN PGP/,$d' > "$RUNNER_TEMP/notes.txt"
+          else
+            echo "Tag $GITHUB_REF_NAME není anotovaný – poznámky k vydání budou prázdné."; : > "$RUNNER_TEMP/notes.txt"
+          fi
+          cat "$RUNNER_TEMP/notes.txt"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Podpis a koncept vydání
+        env:
+          RELEASE_KEY: ${{ secrets.RELEASE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          printf '%s\n' "$RELEASE_KEY" > "$RUNNER_TEMP/release_key"
+          trap 'rm -f "$RUNNER_TEMP/release_key"' EXIT
+          NORMANMAIL_RELEASE_KEY="$RUNNER_TEMP/release_key" python tools/release.py --ci dist --notes-file "$RUNNER_TEMP/notes.txt"
