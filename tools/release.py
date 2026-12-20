@@ -20,6 +20,13 @@ Verze pro macOS (na Macu, až po vydání pro Windows; soukromý klíč zkopíru
   Sestaví dist/NormanMail.app (build.command) a dist/NormanMail-macOS-<arch>.zip, vytvoří a podepíše
   dist/latest-macos-<arch>.json a přes gh je přidá do už existujícího release vX.Y.Z. Pro Apple Silicon
   i Intel spusťte zvlášť na každé architektuře (nebo s Pythonem pro x86_64 pod Rosettou).
+
+Vydání pro Windows i macOS najednou (uživatelé ho uvidí, až bude kompletní):
+    .venv\\Scripts\\python tools\\release.py --draft --notes-file poznamky.txt     (Windows: tag + koncept)
+    .venv/bin/python tools/release.py --macos --notes-file poznamky.txt           (Mac: arm64, pak x86_64)
+    .venv\\Scripts\\python tools\\release.py --publish                             (zkontroluje soubory a zveřejní)
+  Koncept (draft) nevidí veřejnost ani aplikace (ta se ptá na releases/latest), takže nikomu nenabídne
+  aktualizaci, dokud nejsou nahrané všechny platformy.
 """
 
 import argparse
@@ -109,6 +116,33 @@ def check_repo_macos(tag):
         die(f"HEAD není commit vydání {tag} – přepněte se na něj (git checkout {tag}).")
 
 
+def find_gh():
+    return shutil.which("gh") or next((str(p) for p in (Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                                                        / "GitHub CLI" / "gh.exe",) if p.is_file()), None)
+
+
+def publish(tag, allow_missing):
+    """Zveřejní koncept vydání, až obsahuje soubory pro všechny platformy."""
+    gh = find_gh() or die("GitHub CLI (gh) není nainstalované.")
+    out = subprocess.run([gh, "release", "view", tag, "--repo", updater.REPO, "--json", "isDraft,assets"],
+                         cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    info = json.loads(out)
+    if not info["isDraft"]:
+        die(f"Vydání {tag} už je zveřejněné.")
+    have = {a["name"] for a in info["assets"]}
+    need = [updater.ASSET, updater.MANIFEST, updater.MANIFEST + ".sig"]
+    for arch in ("arm64", "x86_64"):
+        need += [f"NormanMail-macOS-{arch}.zip", f"latest-macos-{arch}.json", f"latest-macos-{arch}.json.sig"]
+    missing = [n for n in need if n not in have]
+    if missing:
+        print("V konceptu", tag, "chybí:\n  " + "\n  ".join(missing))
+        if not allow_missing:
+            die("Nahrajte chybějící soubory, nebo zveřejněte i tak s --allow-missing.")
+    subprocess.run([gh, "release", "edit", tag, "--repo", updater.REPO, "--draft=false", "--latest"],
+                   cwd=ROOT, check=True)
+    print("Zveřejněno:", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
+
+
 def build_macos():
     subprocess.run(["./build.command"], cwd=ROOT, check=True)
 
@@ -155,11 +189,17 @@ def main():
     ap.add_argument("--no-publish", action="store_true", help="jen připravit soubory v dist\\")
     ap.add_argument("--allow-dirty", action="store_true", help="přeskočit kontrolu repozitáře (jen na zkoušku)")
     ap.add_argument("--macos", action="store_true", help="přidat k vydání verzi pro macOS (spouštět na Macu)")
+    ap.add_argument("--draft", action="store_true",
+                    help="založit vydání jako koncept (pushne tag, zveřejní se až přes --publish)")
+    ap.add_argument("--publish", action="store_true", help="zveřejnit koncept vydání se všemi platformami")
+    ap.add_argument("--allow-missing", action="store_true", help="s --publish: zveřejnit i bez některé platformy")
     args = ap.parse_args()
     if args.genkey:
         return genkey()
 
     tag = f"v{VERSION}"
+    if args.publish:
+        return publish(tag, args.allow_missing)
     notes = Path(args.notes_file).read_text("utf-8").strip() if args.notes_file else args.notes.strip()
     secret = load_key()
     if args.macos:
@@ -190,16 +230,25 @@ def main():
     if args.no_publish or args.allow_dirty:
         print("Soubory k nahrání do release", tag, ":\n  " + "\n  ".join(files))
         return
-    gh = shutil.which("gh") or next((str(p) for p in (Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-                                                      / "GitHub CLI" / "gh.exe",) if p.is_file()), None)
+    gh = find_gh()
     if not gh:
         print("GitHub CLI (gh) není nainstalované (winget install GitHub.cli). Založte release", tag,
               f"na https://github.com/{updater.REPO}/releases/new ručně a nahrajte:\n  " + "\n  ".join(files))
         return
-    subprocess.run([gh, "release", "create", tag, *files, "--repo", updater.REPO, "--target", "main",
+    extra = ["--target", "main"]
+    if args.draft:
+        # koncept tag sám nevytvoří, Mac ho ale potřebuje (check_repo_macos, git checkout vX.Y.Z)
+        git("tag", "-a", tag, "-m", f"Norman Mail {VERSION}")
+        git("push", "origin", f"refs/tags/{tag}")
+        extra = ["--draft", "--verify-tag"]
+    subprocess.run([gh, "release", "create", tag, *files, "--repo", updater.REPO, *extra,
                     "--title", f"Norman Mail {VERSION}", "--notes", notes or f"Norman Mail {VERSION}"],
                    cwd=ROOT, check=True)
-    print("Vydáno:", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
+    if args.draft:
+        print("Koncept vydání (zatím neveřejný):", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
+        print("Dál: na Macu git checkout", tag, "a tools/release.py --macos, pak tools\\release.py --publish")
+    else:
+        print("Vydáno:", f"https://github.com/{updater.REPO}/releases/tag/{tag}")
 
 
 def release_macos(args, tag, notes, secret):
