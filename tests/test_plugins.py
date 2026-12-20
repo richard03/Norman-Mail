@@ -267,7 +267,10 @@ class StartupTest(PluginTestCase):
         folder = self.make_plugin("linked")
         outside = self.root / "outside"
         outside.mkdir()
-        (folder / "lib").symlink_to(outside, target_is_directory=True)
+        try:
+            (folder / "lib").symlink_to(outside, target_is_directory=True)
+        except OSError:  # Windows bez vývojářského režimu nebo práv správce
+            self.skipTest("symbolické odkazy tu nejde vytvářet")
         self.assertEqual(plugins.discover()["linked"].state, "invalid")
         with self.assertRaises(plugins.PluginError):
             plugins.set_enabled("linked", True)

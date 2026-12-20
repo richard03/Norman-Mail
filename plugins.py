@@ -608,7 +608,7 @@ def _app_call(name, *args):
 
 def _check_relpath(relpath) -> str:
     rel = Path(str(relpath).replace("\\", "/"))
-    if rel.is_absolute() or not rel.parts or any(p in ("", ".", "..") for p in rel.parts) or ":" in str(relpath):
+    if rel.is_absolute() or rel.anchor or not rel.parts or any(p in ("", ".", "..") for p in rel.parts) or ":" in str(relpath):
         raise PluginError(f"invalid path {relpath!r} (must be relative to the data folder)")
     if rel.parts[0] in PROTECTED or rel.parts[0].startswith(PROTECTED_PREFIXES) or rel.name.endswith(".lock"):
         raise PluginError(f"{relpath!r} cannot be replaced by a plugin"
