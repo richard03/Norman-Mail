@@ -17,6 +17,7 @@ if errorlevel 1 (
   copy /y requirements.txt .venv\requirements.installed >nul
 )
 
+.venv\Scripts\python wasmtime_native.py || goto :error
 tasklist /fi "imagename eq NormanMail.exe" 2>nul | find /i "NormanMail.exe" >nul
 if not errorlevel 1 (
   echo Bezi nainstalovana aplikace NormanMail.exe. Verze ze zdrojaku se spusti az po jejim zavreni.

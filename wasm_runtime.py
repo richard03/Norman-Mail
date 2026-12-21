@@ -1,8 +1,9 @@
 """Norman Mail ABI 3. Host and guest exchange UTF-8 JSON across a fresh linear memory."""
 import json
+import sys
 from functools import lru_cache
 
-import wasmtime
+import wasmtime_native
 
 MAX_MODULE = 4 << 20
 MAX_FRAME = 2 << 20
@@ -11,6 +12,12 @@ MAX_MEMORY = 32 << 20
 
 @lru_cache(maxsize=1)
 def _engine():
+    # Frozen builds check the verified input in the PyInstaller spec before
+    # macOS code signing changes the native library bytes.
+    if not getattr(sys, "frozen", False):
+        wasmtime_native.verify()
+    import wasmtime
+
     config = wasmtime.Config()
     config.consume_fuel = True
     config.wasm_threads = False
@@ -22,8 +29,11 @@ def _engine():
 def compile_module(binary):
     if not binary.startswith(b"\0asm\x01\0\0\0") or len(binary) > MAX_MODULE:
         raise ValueError("expected a WebAssembly core module up to 4 MiB")
+    engine = _engine()
+    import wasmtime
+
     try:
-        module = wasmtime.Module(_engine(), binary)
+        module = wasmtime.Module(engine, binary)
     except wasmtime.WasmtimeError:
         raise ValueError("invalid WebAssembly module") from None
     if module.imports:
@@ -41,7 +51,10 @@ def compile_module(binary):
 
 def run(module, event, operation, decode):
     """Run one event. The fuel budget also covers start, allocation and all continuations."""
-    with wasmtime.Store(_engine()) as store:
+    engine = _engine()
+    import wasmtime
+
+    with wasmtime.Store(engine) as store:
         store.set_limits(memory_size=MAX_MEMORY, instances=1, memories=1, tables=4, table_elements=16384)
         store.set_fuel(10_000_000)
         exports = wasmtime.Instance(store, module, []).exports(store)

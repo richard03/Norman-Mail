@@ -5,4 +5,5 @@ flask
 keyring
 pywebview
 sqlcipher3-wheels
+# Python bindings. wasmtime_native.py installs and verifies the patched native runtime.
 wasmtime==51.0.0

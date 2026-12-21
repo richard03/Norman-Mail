@@ -4,6 +4,11 @@ Norman Mail používá Wasmtime na Windows i macOS. Plugin tvoří `plugin.json`
 
 V Nastavení → Pluginy otevřete složku, zkopírujte do ní adresář pluginu a obnovte seznam. Zkontrolujte oprávnění a případné adresy serverů a zapněte plugin. Vypnutí okamžitě odebere přístup k dalším operacím a zahodí čekající události. Již zahájenou operaci může aplikace dokončit. Nouzový režim (`--safe-mode`, `NORMANMAIL_SAFE_MODE=1`) přeskočí aktivaci.
 
+### Běh ze zdrojového kódu
+
+Spouštěcí a sestavovací skripty nainstalují a ověří opravenou nativní knihovnu Wasmtime 51.0.2. Python balíček dodává rozhraní k této knihovně. Při ručním sestavení virtuálního prostředí po instalaci závislostí spusťte `python wasmtime_native.py`. Sestavení odmítne knihovnu bez očekávaného kontrolního součtu.
+
+
 ## Minimální příklad
 
 Ve složce `hello` vytvořte `plugin.json`.

@@ -42,4 +42,5 @@ if pgrep -f "NormanMail.app/Contents/MacOS/NormanMail" >/dev/null; then
   pkill -f "NormanMail.app/Contents/MacOS/NormanMail" >/dev/null 2>&1 || true
 fi
 
+.venv/bin/python wasmtime_native.py
 exec .venv/bin/python main.py

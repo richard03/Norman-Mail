@@ -6,12 +6,11 @@ import os
 import platform
 import sys
 
-from PyInstaller.utils.hooks import collect_dynamic_libs
-
 sys.path.insert(0, SPECPATH)
 from google_client import BUILTIN_NAME, build_client_file, parse_client  # noqa: E402
 from macos import BUNDLE_ID  # noqa: E402
 from version import VERSION  # noqa: E402
+import wasmtime_native  # noqa: E402
 
 APP_NAME = "Norman Mail"
 
@@ -41,9 +40,12 @@ def google_client_datas():
     return [(out, ".")]
 
 
+wasmtime_native.install()
+wasmtime_library = wasmtime_native.verify()
+
 a = Analysis(
     ["main.py"],
-    binaries=collect_dynamic_libs("wasmtime", search_patterns=["*.dll", "*.dylib", "*.so"]),
+    binaries=[(str(wasmtime_library), f"wasmtime/{wasmtime_library.parent.name}")],
     datas=[("static", "static")] + google_client_datas(),
     excludes=EXCLUDES,
     noarchive=False,
