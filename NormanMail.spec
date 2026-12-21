@@ -4,6 +4,8 @@ import json
 import os
 import sys
 
+from PyInstaller.utils.hooks import collect_dynamic_libs
+
 from PyInstaller.utils.win32.versioninfo import (FixedFileInfo, StringFileInfo, StringStruct, StringTable,
                                                   VarFileInfo, VarStruct, VSVersionInfo)
 
@@ -47,6 +49,7 @@ def google_client_datas():
 
 a = Analysis(
     ["main.py"],
+    binaries=collect_dynamic_libs("wasmtime", search_patterns=["*.dll", "*.dylib", "*.so"]),
     datas=[("static", "static"), ("assets/mailer.ico", "assets")] + google_client_datas(),
     excludes=EXCLUDES,
     noarchive=False,

@@ -1,8 +1,9 @@
-"""Enumerační, integrační a regresní testy deklarativních pluginů."""
+"""Enumerační, integrační a regresní testy pluginů WebAssembly."""
 import hashlib
 import json
 import os
 import tempfile
+import time
 import unittest
 from email.message import EmailMessage
 from pathlib import Path
@@ -11,13 +12,27 @@ from unittest import mock
 os.environ.setdefault("MAILER_DATA", tempfile.mkdtemp())
 
 import plugins  # noqa: E402
+import wasmtime  # noqa: E402
 
 
-MANIFEST = {"id": "test", "name": "Test", "version": "1.0", "format": "normanmail-rules", "api": 2}
+MANIFEST = {"id": "test", "name": "Test", "version": "1.0", "format": "normanmail-wasm", "api": 3}
 
 
-def rule(event, op="status", **action):
-    return {"event": event, "actions": [{"op": op, **action}]}
+def module(operation):
+    raw = json.dumps(operation).encode()
+    data = "".join(f"\\{byte:02x}" for byte in raw)
+    return wasmtime.wat2wasm(f"""
+        (module
+          (memory (export "memory") 2)
+          (data (i32.const 0) "{data}")
+          (global $done (mut i32) (i32.const 0))
+          (func (export "nm_alloc") (param i32) (result i32) i32.const 1024)
+          (func (export "nm_step") (param i32 i32) (result i64)
+            global.get $done
+            if (result i64) i64.const 0
+            else i32.const 1 global.set $done i64.const {len(raw)}
+            end))
+    """)
 
 
 class PluginTest(unittest.TestCase):
@@ -32,7 +47,7 @@ class PluginTest(unittest.TestCase):
         self.root = Path(tmp.name)
         for key, value in {
             "PLUGINS_DIR": self.root / "plugins", "STATE_FILE": self.root / "plugins.json",
-            "_active": {}, "_app": None, "_started": False, "_safe_mode": False,
+            "_closing": False, "_active": {}, "_app": None, "_started": False, "_safe_mode": False,
         }.items():
             patch = mock.patch.object(plugins, key, value)
             patch.start()
@@ -41,13 +56,22 @@ class PluginTest(unittest.TestCase):
         self.runtime = mock.Mock()
         plugins.startup(safe_mode=False)
         plugins.ready(self.runtime)
+        self.addCleanup(plugins.shutdown)
 
-    def plugin(self, plugin_id="test", **properties):
+    def plugin(self, plugin_id="test", operation=None, **properties):
         folder = plugins.PLUGINS_DIR / plugin_id
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / plugins.MANIFEST
         path.write_text(json.dumps(dict(MANIFEST, id=plugin_id, **properties)), "utf-8")
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        (folder / "plugin.wasm").write_bytes(module(operation or {"op": "status", "text": "active"}))
+        return self.info(plugin_id)["approval"]
+
+    def wait_for(self, condition):
+        until = time.monotonic() + 3
+        while not condition():
+            if time.monotonic() >= until:
+                self.fail("WASM event timed out")
+            time.sleep(0.01)
 
     def info(self, plugin_id="test"):
         return next(p for p in plugins.info("en")["plugins"] if p["id"] == plugin_id)
@@ -57,14 +81,12 @@ class PluginTest(unittest.TestCase):
                                json={"enabled": enabled, "approval": approval})
 
     def test_enable_and_revoke_while_app_is_running(self):
-        digest = self.plugin(permissions=["ui.status"], rules=[
-            rule("ready", text="active"), rule("shutdown", text="stopped"),
-        ])
+        digest = self.plugin(permissions=["ui.status"], events=["ready", "shutdown"])
         self.assertEqual(self.info()["permissions"], ["ui.status"])
         self.assertEqual(self.info()["state"], "disabled")
         response = self.update(digest)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["plugins"][0]["status"], "active")
+        self.wait_for(lambda: plugins.statuses().get("test") == "active")
         with mock.patch.object(plugins, "_discover", side_effect=AssertionError("unexpected disk scan")):
             self.assertEqual(self.client.get("/api/plugins/status").get_json(), {"test": "active"})
         self.assertTrue(plugins.wants("shutdown"))
@@ -73,9 +95,10 @@ class PluginTest(unittest.TestCase):
         self.assertFalse(self.info()["enabled"])
 
     def test_manifest_change_requires_approval_of_the_new_permissions(self):
-        old = self.plugin(permissions=["ui.status"], rules=[rule("ready", text="old")])
+        old = self.plugin(permissions=["ui.status"], events=["ready"], operation={"op": "status", "text": "old"})
         self.assertEqual(self.update(old).status_code, 200)
-        new = self.plugin(permissions=["ui.notifications"], rules=[rule("ready", "notify", text="new")])
+        self.wait_for(lambda: plugins.statuses().get("test") == "old")
+        new = self.plugin(permissions=["ui.notifications"], events=["ready"], operation={"op": "notify", "text": "new"})
         self.assertEqual(self.info()["state"], "changed")
         self.assertEqual(self.info()["status"], "old")
         self.assertEqual(self.info()["previous_permissions"], ["ui.status"])
@@ -85,10 +108,11 @@ class PluginTest(unittest.TestCase):
         plugins.ready(self.runtime)
         self.runtime.syncer.notice.assert_not_called()
         self.assertEqual(self.update(new).status_code, 200)
+        self.wait_for(lambda: self.runtime.syncer.notice.called)
         self.runtime.syncer.notice.assert_called_once_with("new", level="info")
 
-    def test_safe_mode_keeps_approval_without_running_rules(self):
-        digest = self.plugin(permissions=["ui.notifications"], rules=[rule("ready", "notify", text="active")])
+    def test_safe_mode_keeps_approval_without_running_wasm(self):
+        digest = self.plugin(permissions=["ui.notifications"], events=["ready"], operation={"op": "notify", "text": "active"})
         plugins.startup(safe_mode=True)
         plugins.ready(self.runtime)
         self.assertEqual(self.update(digest).status_code, 200)
@@ -97,6 +121,7 @@ class PluginTest(unittest.TestCase):
         plugins.startup(safe_mode=False)
         plugins.ready(self.runtime)
         self.assertEqual(self.info()["state"], "loaded")
+        self.wait_for(lambda: self.runtime.syncer.notice.called)
         self.runtime.syncer.notice.assert_called_once()
 
     def test_python_and_old_staged_files_are_inert(self):
@@ -119,32 +144,23 @@ class PluginTest(unittest.TestCase):
         self.assertFalse((self.root / "notes.txt").exists())
         self.assertEqual(self.update(digest).status_code, 400)
 
-    def test_manifest_with_python_file_only_evaluates_rules(self):
-        digest = self.plugin(permissions=["ui.status"], rules=[rule("ready", text="DSL")])
+    def test_manifest_with_python_file_only_runs_wasm(self):
+        digest = self.plugin(permissions=["ui.status"], events=["ready"])
         (plugins.PLUGINS_DIR / "test" / "plugin.py").write_text("raise RuntimeError('inert')\n")
         self.assertEqual(self.update(digest).status_code, 200)
-        self.assertEqual(self.info()["status"], "DSL")
+        self.wait_for(lambda: plugins.statuses().get("test") == "active")
         self.assertEqual(self.client.get("/static/plugin.html").status_code, 404)
 
     def test_unknown_operations_and_undeclared_permissions_fail_closed(self):
-        cases = [
-            ([], rule("ready", text="denied"), "requires ui.status"),
-            (["ui.status"], rule("messages_stored", text="denied"), "requires mail.metadata"),
-            ([], rule("ready", "read_file"), "unknown action"),
-            (["unknown.permission"], rule("ready", text="denied"), "unknown or duplicate permission"),
-            (["mail.outgoing.headers"], rule("before_send", "set_header", name="To", value="changed"),
-             "only X- headers"),
-            (["mail.outgoing.headers"], {
-                **rule("before_send", "set_header", name="X-Test", value="allowed"),
-                "when": [{"field": "bcc", "op": "contains", "value": "hidden@example.test"}],
-            }, "bcc requires mail.outgoing.read"),
-        ]
-        for scopes, action, error in cases:
-            with self.subTest(scopes=scopes, action=action):
-                digest = self.plugin(permissions=scopes, rules=[action])
-                self.assertIn(error, self.info()["error"])
-                self.assertEqual(self.update(digest).status_code, 400)
-                self.assertFalse(self.info()["running"])
+        for permissions, events in [([], ["messages_stored"]), (["unknown.permission"], []),
+                                    ([], ["unknown_event"]), ([], ["before_send"])]:
+            digest = self.plugin(permissions=permissions, events=events)
+            self.assertIsNone(digest)
+            self.assertEqual(self.update(digest).status_code, 400)
+        digest = self.plugin(events=["ready"], permissions=["ui.status"])
+        (plugins.PLUGINS_DIR / "test" / "plugin.wasm").write_bytes(module({"op": "notify", "text": "new"}))
+        self.assertEqual(self.update(digest).status_code, 400)
+        self.assertFalse(self.info()["running"])
 
     def test_rejects_duplicate_permissions_keys_and_legacy_settings_access(self):
         self.plugin()
@@ -155,28 +171,20 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(self.update(digest).status_code, 400)
         self.assertIn("require plugin.settings", self.info()["error"])
 
-    def test_metadata_rule_receives_selected_fields_only(self):
-        digest = self.plugin(permissions=["mail.metadata", "ui.status"], rules=[{
-            **rule("messages_stored", text="match"),
-            "when": [{"field": "sender", "op": "equals", "value": "me@example.test"}],
-        }])
-        self.assertEqual(self.update(digest).status_code, 200)
-        plugins.emit("messages_stored", account_id="one", folder="INBOX",
-                     messages=[{"subject": "hello", "from": [{"addr": "me@example.test"}]}])
-        self.assertEqual(self.info()["status"], "match")
-        self.plugin(permissions=["mail.metadata", "ui.status"], rules=[{
-            **rule("messages_stored", text="denied"),
-            "when": [{"field": "body", "op": "equals", "value": "secret"}],
-        }])
-        self.assertIn("invalid field", self.info()["error"])
+    def test_metadata_receives_selected_fields_only(self):
+        digest = self.plugin(permissions=["mail.metadata"], events=["messages_stored"])
+        with mock.patch.object(plugins.wasm_runtime, "run") as run:
+            self.assertEqual(self.update(digest).status_code, 200)
+            plugins.emit("messages_stored", account_id="one", folder="INBOX",
+                         messages=[{"subject": "hello", "from": [{"addr": "me@example.test"}], "body": "secret"}])
+            self.wait_for(lambda: run.called)
+            self.assertEqual(run.call_args.args[1]["data"], {
+                "subject": "hello", "sender": "me@example.test", "account_id": "one", "folder": "INBOX"})
 
-    def test_native_setting_controls_outgoing_rule(self):
+    def test_native_setting_and_outgoing_header(self):
         digest = self.plugin(permissions=["plugin.settings", "mail.outgoing.read", "mail.outgoing.headers"],
                              settings={"marker": {"label": "Marker", "default": "[old]"}},
-                             rules=[{
-                                 **rule("before_send", "set_header", name="X-Test", value="yes"),
-                                 "when": [{"field": "subject", "op": "contains", "value": {"setting": "marker"}}],
-                             }])
+                             events=["before_send"], operation={"op": "set_header", "name": "X-Test", "value": "yes"})
         self.assertEqual(self.update(digest).status_code, 200)
         headers = {"X-Mailer": "1"}
         path = "/api/plugins/test/settings"
@@ -195,18 +203,25 @@ class PluginTest(unittest.TestCase):
                                         json={"approval": digest, "values": {"marker": "[old]"}}).status_code, 404)
 
     def test_outgoing_block_requires_its_own_scope(self):
-        invalid = self.plugin(permissions=["mail.outgoing.headers"], rules=[rule("before_send", "reject", text="stop")])
-        self.assertEqual(self.update(invalid).status_code, 400)
-        digest = self.plugin(permissions=["mail.outgoing.block"], rules=[rule("before_send", "reject", text="stop")])
+        operation = {"op": "reject", "text": "stop"}
+        digest = self.plugin(permissions=["mail.outgoing.headers"], events=["before_send"], operation=operation)
+        self.assertEqual(self.update(digest).status_code, 200)
+        plugins.apply_filter("before_send", EmailMessage())
+        digest = self.plugin(permissions=["mail.outgoing.block"], events=["before_send"], operation=operation)
         self.assertEqual(self.update(digest).status_code, 200)
         with self.assertRaisesRegex(plugins.Rejected, "stop"):
             plugins.apply_filter("before_send", EmailMessage())
 
     def test_outgoing_conditions_see_the_actual_recipient_groups(self):
-        digest = self.plugin(permissions=["mail.outgoing.read", "mail.outgoing.block"], rules=[{
-            **rule("before_send", "reject", text="Denied recipient"),
-            "when": [{"field": "bcc", "op": "contains", "value": "hidden@example.test"}],
-        }])
+        digest = self.plugin(permissions=["mail.outgoing.read", "mail.outgoing.block"], events=["before_send"])
+
+        def filter_event(module, frame, operation, decode):
+            if "hidden@example.test" in frame["data"]["bcc"]:
+                operation({"op": "reject", "text": "Denied recipient"})
+
+        patch = mock.patch.object(plugins.wasm_runtime, "run", filter_event)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.assertEqual(self.update(digest).status_code, 200)
         body = {"account_id": "mail", "to": "person@example.test", "body": "Hello"}
         account = {"id": "mail", "email": "me@example.test"}

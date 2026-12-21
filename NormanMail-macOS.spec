@@ -6,6 +6,8 @@ import os
 import platform
 import sys
 
+from PyInstaller.utils.hooks import collect_dynamic_libs
+
 sys.path.insert(0, SPECPATH)
 from google_client import BUILTIN_NAME, build_client_file, parse_client  # noqa: E402
 from macos import BUNDLE_ID  # noqa: E402
@@ -41,6 +43,7 @@ def google_client_datas():
 
 a = Analysis(
     ["main.py"],
+    binaries=collect_dynamic_libs("wasmtime", search_patterns=["*.dll", "*.dylib", "*.so"]),
     datas=[("static", "static")] + google_client_datas(),
     excludes=EXCLUDES,
     noarchive=False,

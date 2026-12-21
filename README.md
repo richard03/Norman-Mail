@@ -4,7 +4,7 @@ Jednoduchý desktopový emailový klient pro Windows, který obslouží více ú
 
 ## Spuštění
 
-**Pro Windows bez Pythonu** (Windows 10/11, 64bit): celá aplikace je jediný soubor `NormanMail.exe` (asi 12 MB, obsahuje vše potřebné včetně Pythonu). Nic se neinstaluje: uložte ho kamkoli a spusťte. Zástupce v nabídce Start nebo na ploše vytvoříte v **Nastavení → O aplikaci**. Data jsou v `%APPDATA%\NormanMail` (instalace z doby do verze 1.1.0 dál používají `%APPDATA%\Mailer`), hesla ve Správci pověření Windows. Aplikaci odstraníte smazáním souboru (a zástupců).
+**Pro Windows bez Pythonu** (Windows 10/11, 64bit): celá aplikace je jediný soubor `NormanMail.exe` (obsahuje vše potřebné včetně Pythonu). Nic se neinstaluje: uložte ho kamkoli a spusťte. Zástupce v nabídce Start nebo na ploše vytvoříte v **Nastavení → O aplikaci**. Data jsou v `%APPDATA%\NormanMail` (instalace z doby do verze 1.1.0 dál používají `%APPDATA%\Mailer`), hesla ve Správci pověření Windows. Aplikaci odstraníte smazáním souboru (a zástupců).
 - **Portable režim:** když vedle `NormanMail.exe` položíte soubor `portable.txt` (je v `assets\`), ukládá aplikace všechna data přímo do složky, ve které leží (verze do 1.0.2 je měly v podsložce `data`, při prvním spuštění se přesunou), např. na flash disku. Hesla jsou z bezpečnostních důvodů ve Správci pověření Windows daného počítače, takže na jiném počítači je zadáte znovu.
 - Při každém spuštění se aplikace nejdřív rozbalí do dočasné složky (`%TEMP%\_MEI…`), což zabere asi 2 s. Úplně první spuštění trvá déle (kontrola antivirem, příprava WebView2). Dočasné složky, které zůstanou po pádu, aplikace při dalším spuštění sama uklidí.
 - Běží vždy jen jedna instance. Druhé spuštění jen přenese okno běžící aplikace do popředí.
@@ -146,12 +146,12 @@ Nastavení účtů je uložené v `%APPDATA%\NormanMail\` (instalace z doby do v
 
 ## Pluginy
 
-Pluginy spouštějí deklarativní pravidla se schválenými oprávněními. Windows i macOS používají stejný formát.
+Pluginy běží ve WebAssembly přes Wasmtime se schválenými oprávněními. Windows i macOS používají stejný formát.
 
-- **Instalace:** Složku s `plugin.json` zkopírujte do adresáře otevřeného přes **Nastavení → Pluginy → Otevřít složku s pluginy**. Vyberte plugin, zkontrolujte oprávnění a povolte ho. Povolení i vypnutí se projeví ihned.
-- **Přístup:** Aplikace zpřístupňuje jen operace a skupiny dat povolené v manifestu a schválené uživatelem. Po změně manifestu vyžádá nový souhlas. Starší Python pluginy vyžadují převod na nový formát.
+- **Instalace:** Složku s `plugin.json` a `plugin.wasm` zkopírujte do adresáře otevřeného přes **Nastavení → Pluginy → Otevřít složku s pluginy**. Vyberte plugin, zkontrolujte oprávnění a povolte ho. Povolení i vypnutí se projeví ihned.
+- **Přístup:** Aplikace zpřístupňuje jen operace a skupiny dat povolené v manifestu a schválené uživatelem. Po změně manifestu nebo programu vyžádá nový souhlas. Starší pluginy v Pythonu a JSON pravidla vyžadují převod na nový formát.
 - **Nouzový režim:** `NormanMail.exe --safe-mode`, `open -a NormanMail --args --safe-mode` nebo proměnná `NORMANMAIL_SAFE_MODE=1` spustí aplikaci bez pluginů.
-- **Pro autory:** Seznam oprávnění a ukázku pravidel najdete v [dokumentaci pluginů](docs/plugins.md).
+- **Pro autory:** Seznam oprávnění a ukázku modulu najdete v [dokumentaci pluginů](docs/plugins.md).
 
 ## Gmail – přihlášení přes Google (OAuth)
 
@@ -217,7 +217,7 @@ about.text: |
 | `tools/release.py`, `.github/workflows/release.yml` | Vydání nové verze (sestavení, podepsaný `latest.json`, GitHub release; automaticky přes GitHub Actions) |
 | `tools/make_icon.py` | Z předlohy `assets/mailer-256.png` vygeneruje zaoblené ikony `mailer.ico` a `mailer.icns`, logo 120×120 a ikony webu `site/` (potřebuje Pillow) |
 | `tools/i18n_add.py` | Pomocník pro přidání textů do obou vestavěných katalogů |
-| `plugins.py`, `docs/plugins.md` | Pluginy: deklarativní pravidla a oprávnění pluginů, Nastavení → Pluginy, dokumentace pro autory |
+| `plugins.py`, `wasm_runtime.py`, `docs/plugins.md` | Pluginy: WebAssembly a oprávnění pluginů, Nastavení → Pluginy, dokumentace pro autory |
 | `db.py` | Lokální databáze: cache metadat a těl zpráv (`mailer.db`) a uživatelská data (`userdata.db`) |
 | `usersync.py` | Synchronizace uživatelských dat mezi počítači: sledování změn, šifrovaný export, slučující import |
 | `sync.py` | Synchronizace se servery na pozadí, probouzení odložených zpráv |

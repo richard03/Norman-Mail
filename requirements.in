@@ -5,3 +5,4 @@ flask
 keyring
 pywebview
 sqlcipher3-wheels
+wasmtime==51.0.0

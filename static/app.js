@@ -3381,7 +3381,7 @@ function showSettingsSection(section, group = settingsGroupOf(section)) {
   const body = dlg.querySelector('.settings-body');
   body.classList.toggle('no-rules', !hasRules);
   body.classList.toggle('no-list', group === 'app');
-  body.classList.toggle('wide-main', group === 'plugins');  // plugin má k dispozici i místo pro pravidla
+  body.classList.toggle('wide-main', group === 'plugins');  // plugin má k dispozici i místo pro nastavení
   renderSettingsList();
   if (section === 'app') renderAppInfo();
   closePluginPage();
@@ -3589,10 +3589,38 @@ function renderPluginSettings(p) {
   }));
 }
 
+function renderPluginNetwork(p) {
+  const section = $('#pluginNetwork');
+  const allowed = p.permissions.includes('network.https');
+  section.hidden = !allowed;
+  if (!allowed) return;
+  const list = $('#pluginNetworkOrigins');
+  const manifestOrigins = new Set(p.manifest_network_origins || []);
+  list.replaceChildren(...[...(p.network_origins || []), ...(p.pending_network_origins || [])].map(origin => {
+    const pending = p.pending_network_origins?.includes(origin);
+    const item = document.createElement('li');
+    const label = document.createElement('span');
+    label.textContent = origin;
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.className = 'btn';
+    revoke.textContent = t(pending ? 'plugins.networkApprove' : 'plugins.networkRevoke');
+    revoke.dataset.approve = String(Boolean(pending));
+    revoke.dataset.origin = origin;
+    revoke.disabled = !p.running || p.state === 'changed' || pluginUpdating || manifestOrigins.has(origin);
+    if (manifestOrigins.has(origin)) revoke.title = t('plugins.networkManifest');
+    item.append(label, ' ', revoke);
+    return item;
+  }));
+}
+
 function renderPluginPermissions(selector, scopes) {
   $(selector).replaceChildren(...scopes.map(scope => {
     const item = document.createElement('li');
-    item.textContent = t(`plugins.permission.${scope}`);
+    const dataScope = scope.match(/^user_data\.(export|import)\.([a-z_]+)$/);
+    item.textContent = dataScope
+      ? t(`plugins.permission.user_data.${dataScope[1]}`, { group: t(`plugins.dataGroup.${dataScope[2]}`) })
+      : t(`plugins.permission.${scope}`);
     return item;
   }));
 }
@@ -3605,9 +3633,16 @@ function renderPluginStatus(status) {
 async function pollPluginStatus(request, id) {
   if (request !== pluginRequest) return;
   try {
-    const statuses = await api('/api/plugins/status');
+    const statuses = await api('/api/plugins/status?details=1');
     if (request !== pluginRequest) return;
-    renderPluginStatus(Object.prototype.hasOwnProperty.call(statuses, id) ? statuses[id] : null);
+    const live = Object.prototype.hasOwnProperty.call(statuses, id) ? statuses[id] : null;
+    renderPluginStatus(live?.error || live?.status);
+    const plugin = pluginById(id);
+    const pending = live?.approval === plugin?.approval ? live?.pending_network_origins || [] : [];
+    if (plugin && !pluginUpdating && JSON.stringify(pending) !== JSON.stringify(plugin.pending_network_origins)) {
+      plugin.pending_network_origins = pending;
+      renderPluginNetwork(plugin);
+    }
   } catch {
     if (request !== pluginRequest) return;
   }
@@ -3669,7 +3704,27 @@ function renderPlugin(p) {
     pluginApproval = null;
     $('#pluginConfirm').hidden = true;
   }
+  const buttons = $('#pluginButtons');
+  buttons.hidden = !p.buttons.length;
+  buttons.replaceChildren(...p.buttons.map(action => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn';
+    button.textContent = action.label;
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await api('/api/plugins/' + enc(p.id) + '/action', {
+          method: 'POST', body: { approval: p.approval, id: action.id },
+        });
+      } catch (err) { toast(err.message, true); }
+      finally { button.disabled = false; }
+    });
+    return button;
+  }));
   renderPluginSettings(p);
+  renderPluginNetwork(p);
+
 }
 
 async function setPluginEnabled(id, enabled, approval) {
@@ -3719,6 +3774,21 @@ $('#pluginSettingsForm').addEventListener('submit', async e => {
     await api('/api/plugins/' + enc(p.id) + '/settings', { method: 'PUT', body: { approval: p.approval, values } });
   } catch (err) { toast(err.message, true); }
   finally { submit.disabled = false; }
+});
+$('#pluginNetworkOrigins').addEventListener('click', async e => {
+  const button = e.target.closest('button[data-origin]');
+  const p = pluginById(settingsPlugin);
+  if (!button || !p?.running || !p.approval || pluginUpdating) return;
+  pluginUpdating = true;
+  try {
+    await api('/api/plugins/' + enc(p.id) + '/network-origin', {
+      method: 'PUT', body: { approval: p.approval, url: button.dataset.origin, allowed: button.dataset.approve === 'true' },
+    });
+  } catch (err) { toast(err.message, true); }
+  finally {
+    pluginUpdating = false;
+    if (settingsGroup === 'plugins' && $('#settingsDialog').open) renderPlugins();
+  }
 });
 $('#pluginsOpenFolder').addEventListener('click', async () => {
   try { await api('/api/plugins/folder', { method: 'POST' }); } catch (err) { toast(err.message, true); }

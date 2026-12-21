@@ -1,20 +1,25 @@
-"""Deklarativní pluginy Norman Mailu. Jediným vstupem pluginu je manifest JSON."""
+"""Norman Mail WebAssembly plugin host."""
 import hashlib
 import json
+import logging
 import os
 import re
+import secrets
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 
+import wasm_runtime
 from store import DATA_DIR, KEYRING_OK, keyring
 from version import VERSION
 
-API_VERSION = 2
+API_VERSION = 3
 PLUGINS_DIR = DATA_DIR / "plugins"
 STATE_FILE = DATA_DIR / "plugins.json"
 MANIFEST = "plugin.json"
@@ -24,13 +29,17 @@ ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 HEADER_RE = re.compile(r"X-[A-Za-z0-9-]{1,60}", re.IGNORECASE | re.ASCII)
 DATA_GROUPS = ("accounts", "settings", "user_folders", "folder_rules", "category_rules", "spam_rules",
                "todos", "resolved", "marks", "snoozes", "bayes")
-MAX_PLUGIN_TRANSFER = 32 * 1024 * 1024
-MAX_PLUGIN_RESPONSE = 32 * 1024 * 1024
-MAX_PLUGIN_REQUEST = 32 * 1024 * 1024
+MAX_PLUGIN_TRANSFER = 64 * 1024 * 1024
+MAX_PLUGIN_STATE = 1024 * 1024
+
 
 # Událost -> (oprávnění k odběru, povolená pole a případná další oprávnění k jejich čtení).
 EVENTS = {
     "ready": (None, {}),
+    "timer": ("timer", {}),
+    "action": (None, {"id": None}),
+    "plugin_settings_changed": ("plugin.settings", {}),
+    "network_origin_changed": ("network.https", {"origin": None, "allowed": None}),
     "shutdown": (None, {}),
     "accounts_changed": ("accounts.changes", {"action": None, "account_id": None}),
     "settings_changed": ("settings.changes", {"key": None}),
@@ -52,15 +61,19 @@ ACTIONS = {
 PERMISSIONS = frozenset(
     {scope for scope, _ in EVENTS.values() if scope}
     | {scope for _, fields in EVENTS.values() for scope in fields.values() if scope}
-    | set(ACTIONS.values()) | {"plugin.settings", "network.https", "plugin.secrets"}
+    | set(ACTIONS.values()) | {"plugin.settings", "plugin.state", "network.https", "plugin.secrets"}
     | {f"user_data.{direction}.{section}" for direction in ("export", "import") for section in DATA_GROUPS}
 )
 
 _lock = threading.RLock()
+_import_lock = threading.Lock()
 _active = {}
 _started = False
+_closing = False
+_shutdown_worker = None
 _safe_mode = False
 _app = None
+log = logging.getLogger("mailer.plugins")
 
 
 class PluginError(Exception):
@@ -68,19 +81,22 @@ class PluginError(Exception):
 
 
 class Rejected(Exception):
-    """Schválené pravidlo zablokovalo odeslání."""
+    """Plugin zablokoval odeslání."""
 
 
 class HostCapabilities:
-    """Omezené hostitelské operace pro případné nativní pluginové workflow aplikace."""
+    """Operations bound to one approved activation."""
 
-    def __init__(self, plugin_id, approval):
-        self.plugin_id, self.approval = plugin_id, approval
+    def __init__(self, plugin):
+        self.plugin_id = plugin.id
+        self._activation = plugin
 
     def _plugin(self, permission=None):
         with _lock:
+            _require(not _closing or threading.current_thread() is _shutdown_worker,
+                     "application is shutting down")
             plugin = _active.get(self.plugin_id)
-            _require(plugin is not None and plugin.digest == self.approval, "plugin is not active or approval changed")
+            _require(plugin is self._activation, "plugin is not active or approval changed")
             if permission is not None:
                 _require(permission in plugin.scopes, f"operation requires {permission}")
             return plugin
@@ -95,22 +111,25 @@ class HostCapabilities:
                      f"operation requires user_data.{direction}.{section}")
         return selected
 
-    def export_user_data(self, key, sections):
-        """Returns one encrypted transfer package containing only the approved user data groups."""
+    def export_user_data(self, key, sections, since=None):
+        """Returns an encrypted package and cursor for approved groups, optionally incrementally."""
         plugin = self._plugin()
         selected = self._sections(plugin, "export", sections)
         app = _app
         _require(app is not None, "application is not ready")
         folder = DATA_DIR / "plugin-data" / self.plugin_id
+        _require(not folder.is_symlink() and not folder.parent.is_symlink(), "unsafe plugin folder")
         folder.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix="export-", suffix=".nmsync", dir=folder)
         os.close(fd)
         path = Path(name)
         try:
-            app.database.usersync.export(path, key, app.store.list_public(), app_version=VERSION, sections=selected)
-            data = path.read_bytes()
+            cursor = app.database.usersync.export(path, key, app.store.list_public(), since=since,
+                                                  app_version=VERSION, sections=selected)
+            with path.open("rb") as stream:
+                data = stream.read(MAX_PLUGIN_TRANSFER + 1)
             _require(len(data) <= MAX_PLUGIN_TRANSFER, "user data package is too large")
-            return data
+            return {"package": data, "cursor": cursor}
         finally:
             path.unlink(missing_ok=True)
 
@@ -122,31 +141,48 @@ class HostCapabilities:
         app = _app
         _require(app is not None, "application is not ready")
         folder = DATA_DIR / "plugin-data" / self.plugin_id
+        _require(not folder.is_symlink() and not folder.parent.is_symlink(), "unsafe plugin folder")
         folder.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix="import-", suffix=".nmsync", dir=folder)
         path = Path(name)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(package)
-            return app.database.usersync.import_(path, key, app, sections=selected)
+            with _import_lock:
+                self._plugin()
+                return app.import_user_data(path, key, sections=selected)
         finally:
             path.unlink(missing_ok=True)
 
-    def request(self, method, url, *, headers=None, body=None, timeout=30):
+    def request_network_origin(self, url):
+        """Queues an origin for user approval. Returns True if already approved."""
+        origin = _normalize_origin(url)
+        with _lock:
+            plugin = self._plugin("network.https")
+            if origin in _approved_origins(plugin, _state()):
+                return True
+            _require(origin in plugin.pending_origins or len(plugin.pending_origins) < 16,
+                     "too many pending server approvals")
+            plugin.pending_origins.add(origin)
+            return False
+
+    def _check_origin(self, origin):
+        with _lock:
+            plugin = self._plugin("network.https")
+            _require(origin in _approved_origins(plugin, _state()), "server origin is not approved")
+
+    def request(self, method, url, *, headers=None, body=None, timeout=30, max_response_bytes=MAX_PLUGIN_TRANSFER):
         """Makes a bounded HTTPS request to an exact manifest-approved origin; redirects are refused."""
-        plugin = self._plugin("network.https")
+        self._plugin("network.https")
         _require(isinstance(method, str) and method.upper() in ("GET", "POST"), "only GET and POST are supported")
-        parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
-        _require(parts is not None and parts.scheme == "https" and parts.hostname and not parts.username
-                 and not parts.password, "HTTPS URL required")
         try:
-            origin = f"https://{parts.hostname.encode('idna').decode('ascii').lower()}"
-            if parts.port and parts.port != 443:
-                origin += f":{parts.port}"
-        except (UnicodeError, ValueError):
+            parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        except ValueError:
             raise PluginError("invalid request URL")
-        _require(origin in plugin.network_origins, "server origin is not approved")
-        _require(not (parts.fragment), "URL fragments are not sent")
+        _require(parts is not None, "invalid request URL")
+        origin = _normalize_origin(url)
+        self._check_origin(origin)
+        _require(not parts.fragment, "URL fragments are not sent")
         headers = {} if headers is None else headers
         _require(isinstance(headers, dict) and len(headers) <= 32, "invalid request headers")
         safe_headers = {}
@@ -154,19 +190,24 @@ class HostCapabilities:
             _require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", name)
                      and isinstance(value, str) and len(value) <= 4096
                      and not any(ord(c) < 32 or ord(c) == 127 for c in value), "invalid request header")
-            _require(name.lower() not in {"host", "connection", "content-length", "transfer-encoding"},
+            _require(name.lower() not in {"host", "connection", "content-length", "transfer-encoding",
+                                          "proxy-authorization", "proxy-connection", "upgrade", "trailer"},
                      "managed request header")
             safe_headers[name] = value
         _require(body is None or isinstance(body, bytes), "request body must be bytes")
-        _require(body is None or len(body) <= MAX_PLUGIN_REQUEST, "request body is too large")
+        _require(body is None or len(body) <= MAX_PLUGIN_TRANSFER, "request body is too large")
         _require(type(timeout) in (int, float) and 1 <= timeout <= 60, "invalid request timeout")
-        request = urllib.request.Request(url, data=body, headers=safe_headers, method=method.upper())
+        _require(type(max_response_bytes) is int and 0 <= max_response_bytes <= MAX_PLUGIN_TRANSFER,
+                 "invalid response size limit")
+        request_url = origin + (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        request = urllib.request.Request(request_url, data=body, headers=safe_headers, method=method.upper())
 
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, response_headers, newurl):
                 return None
 
         opener = urllib.request.build_opener(NoRedirect())
+        self._check_origin(origin)
         try:
             response = opener.open(request, timeout=timeout)
         except urllib.error.HTTPError as error:
@@ -175,9 +216,17 @@ class HostCapabilities:
                 raise PluginError("redirects are not allowed")
             response = error
         with response:
-            result = response.read(MAX_PLUGIN_RESPONSE + 1)
-            _require(len(result) <= MAX_PLUGIN_RESPONSE, "server response is too large")
-            return {"status": response.status, "headers": dict(response.headers.items()), "body": result}
+            result = bytearray()
+            deadline = time.monotonic() + timeout
+            while len(result) <= max_response_bytes:
+                self._plugin("network.https")
+                _require(time.monotonic() < deadline, "response timeout")
+                chunk = response.read1(min(65536, max_response_bytes + 1 - len(result)))
+                if not chunk:
+                    break
+                result.extend(chunk)
+            _require(len(result) <= max_response_bytes, "server response is too large")
+            return {"status": response.status, "headers": dict(response.headers.items()), "body": bytes(result)}
 
     def set_secret(self, name, value):
         self._plugin("plugin.secrets")
@@ -201,6 +250,47 @@ class HostCapabilities:
         except keyring.errors.PasswordDeleteError:
             pass
 
+    def load_state(self):
+        """Reads this plugin's bounded JSON state."""
+        self._plugin("plugin.state")
+        folder = DATA_DIR / "plugin-data" / self.plugin_id
+        path = folder / "host-state.json"
+        if not path.exists() and not path.is_symlink():
+            return {}
+        _require(path.is_file() and not path.is_symlink() and not folder.is_symlink()
+                 and not folder.parent.is_symlink(), "plugin state path is unsafe")
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_PLUGIN_STATE + 1)
+            _require(len(raw) <= MAX_PLUGIN_STATE, "plugin state is too large")
+            value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_invalid_constant)
+        except (OSError, ValueError, RecursionError):
+            raise PluginError("plugin state is invalid") from None
+        _require(isinstance(value, dict), "plugin state must be a JSON object")
+        return value
+
+    def save_state(self, value):
+        """Atomically stores bounded JSON state in this plugin's private host-managed directory."""
+        self._plugin("plugin.state")
+        _require(isinstance(value, dict), "plugin state must be a JSON object")
+        try:
+            raw = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            raise PluginError("plugin state is not valid JSON")
+        _require(len(raw) <= MAX_PLUGIN_STATE, "plugin state is too large")
+        folder = DATA_DIR / "plugin-data" / self.plugin_id
+        _require(not folder.is_symlink() and not folder.parent.is_symlink(), "unsafe plugin folder")
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "host-state.json"
+        _require(not path.is_symlink(), "plugin state path is unsafe")
+        fd, tempname = tempfile.mkstemp(prefix="host-state-", suffix=".tmp", dir=folder)
+        temp = Path(tempname)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 def _object(pairs):
     result = {}
@@ -218,6 +308,30 @@ def _invalid_constant(value):
 def _require(test, message):
     if not test:
         raise PluginError(message)
+
+
+def _normalize_origin(value, *, manifest=False):
+    _require(isinstance(value, str) and len(value) <= 2048 and not any(ord(c) <= 32 for c in value)
+             and "\\" not in value, "invalid server URL")
+    try:
+        parts = urllib.parse.urlsplit(value.strip())
+        hostname = parts.hostname
+    except ValueError:
+        raise PluginError("invalid server URL")
+    _require(parts.scheme.lower() == "https" and hostname and parts.username is None and parts.password is None
+             and not parts.fragment, "server must use HTTPS")
+    if manifest:
+        _require(not parts.path and not parts.query, "network origins must not contain a path or query")
+    try:
+        host = hostname.encode("idna").decode("ascii").lower()
+        _require(re.fullmatch(r"[a-z0-9.:-]+", host), "invalid server name")
+        host = f"[{host}]" if ":" in host else host
+        port = parts.port
+        _require(port is None or 1 <= port <= 65535, "invalid server port")
+        origin = "https://" + host + (f":{port}" if port and port != 443 else "")
+    except (UnicodeError, ValueError):
+        raise PluginError("invalid server origin")
+    return origin
 
 
 def _text(value, label, *, empty=False):
@@ -246,50 +360,6 @@ def _version_tuple(value):
     return parts + (0,) * (4 - len(parts))
 
 
-def _validate_rule(rule, scopes, options):
-    _require(isinstance(rule, dict) and {"event", "actions"} <= rule.keys() <= {"event", "when", "actions"},
-             "invalid rule")
-    event = rule["event"]
-    _require(isinstance(event, str) and event in EVENTS, "unknown event")
-    event_scope, fields = EVENTS[event]
-    _require(event_scope is None or event_scope in scopes, f"{event} requires {event_scope}")
-    if event == "before_send":
-        _require(bool(scopes & {"mail.outgoing.read", "mail.outgoing.headers", "mail.outgoing.block"}),
-                 "before_send requires an outgoing mail permission")
-    conditions = rule.get("when", [])
-    _require(isinstance(conditions, list) and len(conditions) <= 8, "invalid conditions")
-    for condition in conditions:
-        _require(isinstance(condition, dict) and set(condition) == {"field", "op", "value"}, "invalid condition")
-        field, op, value = (condition[k] for k in ("field", "op", "value"))
-        _require(isinstance(field, str) and field in fields, f"invalid field for {event}")
-        _require(fields[field] is None or fields[field] in scopes, f"{field} requires {fields[field]}")
-        _require(op in ("equals", "contains"), "unknown condition operator")
-        if isinstance(value, dict):
-            _require(set(value) == {"setting"} and isinstance(value["setting"], str)
-                     and value["setting"] in options, "unknown plugin setting")
-        elif op == "contains" or isinstance(value, str):
-            _text(value, "condition value", empty=(op == "equals"))
-        else:
-            _require(type(value) in (bool, int), "invalid condition value")
-    actions = rule["actions"]
-    _require(isinstance(actions, list) and 1 <= len(actions) <= 8, "invalid actions")
-    for action in actions:
-        _require(isinstance(action, dict), "invalid action")
-        name = action.get("op")
-        _require(isinstance(name, str) and name in ACTIONS, "unknown action")
-        _require(ACTIONS[name] in scopes, f"{name} requires {ACTIONS[name]}")
-        if name in ("set_header", "reject"):
-            _require(event == "before_send", f"{name} requires before_send")
-        if name == "set_header":
-            _require(set(action) == {"op", "name", "value"}, "invalid header action")
-            header = action["name"]
-            _require(isinstance(header, str) and HEADER_RE.fullmatch(header), "only X- headers are supported")
-            _text(action["value"], "header value")
-        else:
-            _require(set(action) == {"op", "text"}, "invalid text action")
-            _text(action["text"], "action text")
-
-
 class Plugin:
     def __init__(self, folder):
         self.id = folder.name
@@ -302,7 +372,13 @@ class Plugin:
         self.options = {}
         self.settings = {}
         self.network_origins = frozenset()
-        self.rules = {}
+        self.pending_origins = set()
+        self.module = None
+        self.events = frozenset()
+        self.buttons = {}
+        self.condition = threading.Condition()
+        self.queue = deque()
+        self.stopped = False
         try:
             self._read(folder)
         except (OSError, ValueError, RecursionError, PluginError) as e:
@@ -322,9 +398,10 @@ class Plugin:
                 _local_text(m[key], key)
         _text(m.get("version"), "version")
         self.manifest = m
-        if m.get("format") != "normanmail-rules":
-            self.state = "legacy" if "format" not in m else "incompatible"
+        if m.get("format") != "normanmail-wasm":
+            self.state = "legacy" if m.get("format") in (None, "normanmail-rules") else "incompatible"
             return
+        _require("rules" not in m, "rules are unsupported")
         _require(type(m.get("api")) is int and m["api"] > 0, "api must be a positive integer")
         minimum = m.get("min_app_version", "0")
         _require(isinstance(minimum, str) and re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,6}){0,3}", minimum),
@@ -344,16 +421,7 @@ class Plugin:
                  "invalid network_origins")
         normalized_origins = set()
         for origin in origins:
-            parts = urllib.parse.urlsplit(origin)
-            _require(parts.scheme == "https" and parts.hostname and not parts.username and not parts.password
-                     and not parts.path and not parts.query and not parts.fragment,
-                     "network origins must be HTTPS origins without a path")
-            try:
-                normalized = f"https://{parts.hostname.encode('idna').decode('ascii').lower()}"
-                if parts.port and parts.port != 443:
-                    normalized += f":{parts.port}"
-            except (UnicodeError, ValueError):
-                raise PluginError("invalid network origin")
+            normalized = _normalize_origin(origin, manifest=True)
             _require(origin.lower().rstrip("/") == normalized, "network origin must be canonical")
             normalized_origins.add(normalized)
         _require(not normalized_origins or "network.https" in scopes, "network_origins require network.https")
@@ -365,15 +433,40 @@ class Plugin:
                      "invalid plugin setting")
             _local_text(field["label"], "setting label")
             _text(field["default"], "setting default", empty=True)
-        rules = m.get("rules", [])
-        _require(isinstance(rules, list) and len(rules) <= 64, "invalid rules")
-        for rule in rules:
-            _validate_rule(rule, scopes, options)
+        events = m.get("events", [])
+        _require(isinstance(events, list) and all(isinstance(e, str) and e in EVENTS for e in events)
+                 and len(set(events)) == len(events), "invalid events")
+        for event in events:
+            scope = EVENTS[event][0]
+            _require(not scope or scope in scopes, f"{event} requires {scope}")
+        if "before_send" in events:
+            _require(any(s.startswith("mail.outgoing.") for s in scopes), "missing outgoing permission")
+        self.interval = m.get("interval_seconds")
+        if "timer" in events:
+            _require(type(self.interval) is int and 30 <= self.interval <= 86400, "invalid timer")
+        buttons = m.get("buttons", {})
+        _require(isinstance(buttons, dict) and len(buttons) <= 16 and (not buttons or "action" in events),
+                 "invalid buttons")
+        for name, label in buttons.items():
+            _require(ID_RE.fullmatch(name), "invalid button id")
+            _local_text(label, "button")
+        self.buttons = buttons
+        self.events = frozenset(events)
         self.scopes, self.options, self.network_origins = scopes, options, frozenset(normalized_origins)
-        for rule in rules:
-            self.rules.setdefault(rule["event"], []).append(rule)
-        # Schvalují se stejné bajty, ze kterých vznikla pravidla. Jiné soubory se nevyhodnocují.
-        self.digest = hashlib.sha256(raw).hexdigest()
+        path = folder / "plugin.wasm"
+        _require(path.is_file() and not path.is_symlink(), "invalid plugin.wasm")
+        with path.open("rb") as stream:
+            binary = stream.read(wasm_runtime.MAX_MODULE + 1)
+        _require(len(binary) <= wasm_runtime.MAX_MODULE and binary.startswith(b"\0asm"), "invalid plugin.wasm")
+        self.binary = binary
+        self.digest = hashlib.sha256(hashlib.sha256(raw).digest() + hashlib.sha256(binary).digest()).hexdigest()
+
+    def compile(self):
+        try:
+            self.module = wasm_runtime.compile_module(self.binary)
+            self.binary = None
+        except ValueError as exc:
+            raise PluginError(str(exc)) from None
 
 
 def _discover():
@@ -413,86 +506,248 @@ def _settings(plugin, state):
             for key, field in plugin.options.items()}
 
 
-def _matches(conditions, data, settings):
-    for condition in conditions:
-        actual = data.get(condition["field"])
-        value = condition["value"]
-        if isinstance(value, dict):
-            value = settings[value["setting"]]
-        if condition["op"] == "contains":
-            if not (value and isinstance(actual, (str, list, tuple)) and value in actual):
-                return False
-        elif type(actual) is not type(value) or actual != value:
-            return False
-    return True
+class Invocation:
+    """One event, one temporary binary buffer. No Python objects cross the ABI."""
+
+    def __init__(self, plugin, message):
+        self.plugin = plugin
+        self.host = HostCapabilities(plugin)
+        self.message = message
+        self.headers = {}
+        self.blob = None
+        self.io_left = 128 << 20
+        self.deadline = time.monotonic() + 60
+        self.calls = {}
+
+    def __call__(self, request):
+        op = request["op"]
+        self.host._plugin()
+        _require(time.monotonic() < self.deadline, "event timed out")
+        self.calls[op] = self.calls.get(op, 0) + 1
+        limit = {"notify": 1, "set_header": 8, "export": 4, "import": 4, "save_state": 4,
+                 "set_secret": 8, "delete_secret": 8, "get_secret": 16}.get(op, 128)
+        _require(self.calls[op] <= limit, "operation budget exceeded")
+        try:
+            result = self.perform(op, request)
+            return {"ok": True, "result": result}
+        except Rejected:
+            raise
+        except PluginError:
+            return {"ok": False, "error": "denied_or_invalid"}
+        except Exception:
+            # Exceptions may include credentials, URL parameters or server responses.
+            return {"ok": False, "error": "operation_failed"}
+
+    def perform(self, op, req):
+        if op in ACTIONS:
+            self.host._plugin(ACTIONS[op])
+            if op == "set_header":
+                name = req["name"]
+                _require(self.message is not None and HEADER_RE.fullmatch(name), "invalid header")
+                _text(req["value"], "header")
+                self.headers[f"X-NormanMail-{self.plugin.id}.{name[2:]}"] = req["value"]
+                return
+            _text(req["text"], "text")
+            if op == "reject":
+                _require(self.message is not None, "outside before_send")
+                raise Rejected(req["text"])
+            if op == "status":
+                self.plugin.status = req["text"]
+            else:
+                _app.syncer.notice(req["text"], level="info")
+            return
+
+        _require(self.message is None, "blocking operation in before_send")
+        if op == "load_state":
+            return self.host.load_state()
+        if op == "save_state":
+            return self.host.save_state(req["value"])
+        if op == "get_secret":
+            return self.host.get_secret(req["name"])
+        if op == "set_secret":
+            return self.host.set_secret(req["name"], req["value"])
+        if op == "delete_secret":
+            return self.host.delete_secret(req["name"])
+        if op == "random":
+            return secrets.token_hex(32)
+        if op == "request_origin":
+            return self.host.request_network_origin(req["url"])
+        if op == "https":
+            self.host._plugin("network.https")
+            return self.https(req)
+        if op in ("export", "import"):
+            self.host._sections(self.plugin, op, req["sections"])
+            key = bytes.fromhex(self.host.get_secret(req["key"]))
+            _require(len(key) == 32, "invalid key")
+            if op == "export":
+                result = self.host.export_user_data(key, req["sections"], req.get("since"))
+                self.blob = result["package"]
+                return {"cursor": result["cursor"], **self.metadata()}
+            summary = self.host.import_user_data(self.blob, key, req["sections"])
+            return {"applied": summary["applied"], "unchanged": summary["unchanged"],
+                    "skipped": len(summary["skipped"])}
+        raise PluginError("unknown operation")
+
+    def metadata(self):
+        return {"size": len(self.blob), "sha256": hashlib.sha256(self.blob).hexdigest()}
+
+    def https(self, req):
+        body = None
+        if "offset" in req:
+            start, size = req["offset"], req["size"]
+            _require(self.blob is not None and type(start) is int and type(size) is int
+                     and 0 <= start <= start + size <= len(self.blob), "invalid slice")
+            body = self.blob[start:start + size]
+        elif "body" in req:
+            body = req["body"].encode()
+        self.io_left -= len(body or b"")
+        _require(self.io_left >= 0, "transfer budget exceeded")
+        binary = req.get("download") is True
+        limit = min(MAX_PLUGIN_TRANSFER if binary else 512 * 1024, self.io_left)
+        response = self.host.request(req["method"], req["url"], headers=req.get("headers"), body=body,
+                                     timeout=min(15, max(1, self.deadline - time.monotonic())),
+                                     max_response_bytes=limit)
+        self.host._check_origin(_normalize_origin(req["url"]))
+        data = response["body"]
+        self.io_left -= len(data)
+        status = response["status"]
+        if binary and 200 <= status < 300:
+            self.blob = data
+            return {"status": status, **self.metadata()}
+        return {"status": status, "body": data[:512 * 1024].decode("utf-8", "replace")}
 
 
-def _run(plugin, event, data, message=None):
-    if event not in plugin.rules:
+def _decode(raw):
+    return json.loads(raw, object_pairs_hook=_object, parse_constant=_invalid_constant)
+
+
+def _invoke(plugin, event, data, message=None):
+    if event not in plugin.events:
         return
     scope, fields = EVENTS[event]
     if scope and scope not in plugin.scopes:
         return
-    visible = {key: data[key] for key, permission in fields.items()
-               if key in data and (permission is None or permission in plugin.scopes)}
-    for rule in plugin.rules[event]:
-        if not _matches(rule.get("when", []), visible, plugin.settings):
-            continue
-        for action in rule["actions"]:
-            name = action["op"]
-            if ACTIONS[name] not in plugin.scopes:
-                continue
-            if name == "status":
-                plugin.status = action["text"]
-            elif name == "notify" and _app is not None:
-                _app.syncer.notice(action["text"], level="info")
-            elif name == "set_header" and message is not None:
-                # Doplní metadatovou hlavičku pluginu. Obálka i standardní MIME hlavičky jsou mimo dosah.
-                header = f"X-NormanMail-{plugin.id}.{action['name'][2:]}"
-                if header in message:
-                    message.replace_header(header, action["value"])
-                else:
-                    message[header] = action["value"]
-            elif name == "reject" and message is not None:
-                raise Rejected(action["text"])
+    visible = {k: data[k] for k, perm in fields.items() if k in data and (not perm or perm in plugin.scopes)}
+    invocation = Invocation(plugin, message)
+    try:
+        invocation.host._plugin()
+        wasm_runtime.run(plugin.module, {"event": event, "data": visible, "settings": dict(plugin.settings)},
+                         invocation, _decode)
+        invocation.host._plugin()
+        plugin.error = None
+        for header, value in invocation.headers.items():
+            if header in message:
+                message.replace_header(header, value)
+            else:
+                message[header] = value
+    except Rejected:
+        raise
+    except Exception:
+        if plugin.stopped and event != "shutdown":
+            return
+        log.warning("WASM event failed: %s (%s)", plugin.id, event)
+        plugin.error = "WebAssembly event failed: " + event
+        if message is not None and "mail.outgoing.block" in plugin.scopes:
+            raise Rejected(plugin.error) from None
+
+
+def _worker(plugin):
+    interval = plugin.interval if "timer" in plugin.events else None
+    tick = time.monotonic() + interval if interval else None
+    while True:
+        with plugin.condition:
+            delay = max(0, tick - time.monotonic()) if tick else None
+            plugin.condition.wait_for(lambda: plugin.stopped or plugin.queue, timeout=delay)
+            if plugin.stopped:
+                return
+            if tick and time.monotonic() >= tick:
+                tick = time.monotonic() + interval
+                event, data = "timer", {}
+            else:
+                event, data = plugin.queue.popleft()
+        _invoke(plugin, event, data)
+
+
+def _enqueue(plugin, event, **data):
+    if event not in plugin.events or _closing:
+        return
+    with plugin.condition:
+        if len(plugin.queue) >= 128:
+            plugin.error = "WebAssembly event queue full"
+            return
+        plugin.queue.append((event, data))
+        plugin.condition.notify()
+
+
+def _stop(plugin):
+    with plugin.condition:
+        plugin.stopped = True
+        plugin.queue.clear()
+        plugin.condition.notify()
 
 
 def startup(safe_mode=None):
-    global _safe_mode, _started, _app
+    global _safe_mode, _started, _app, _closing
     with _lock:
+        for plugin in _active.values():
+            _stop(plugin)
         _active.clear()
         _app = None
         _safe_mode = (("--safe-mode" in sys.argv[1:] or os.environ.get("NORMANMAIL_SAFE_MODE") == "1")
                       if safe_mode is None else safe_mode)
+        _closing = False
         _started = True
 
 
 def ready(app_module):
     global _app
     with _lock:
-        if not _started:
+        if not _started or _safe_mode:
             return
         _app = app_module
-        if _safe_mode:
-            return
         state = _state()
         for plugin in _discover().values():
             entry = _entry(state, plugin.id)
             if plugin.digest and entry.get("enabled") is True and entry.get("hash") == plugin.digest:
-                _activate(plugin, state)
+                try:
+                    _activate(plugin, state)
+                except PluginError:
+                    log.warning("Cannot activate WASM plugin %s", plugin.id)
 
 
 def _activate(plugin, state):
+    if plugin.module is None:
+        plugin.compile()
     plugin.settings = _settings(plugin, state)
-    _run(plugin, "ready", {})
+    if plugin.id in _active:
+        _stop(_active[plugin.id])
     _active[plugin.id] = plugin
+    _enqueue(plugin, "ready")
+    plugin.worker = threading.Thread(target=_worker, args=(plugin,), daemon=True, name="wasm-" + plugin.id)
+    plugin.worker.start()
+
+
+def _finish(plugins):
+    for plugin in plugins:
+        plugin.worker.join(timeout=1)
+        if not plugin.worker.is_alive():
+            _invoke(plugin, "shutdown", {})
 
 
 def shutdown():
-    global _started, _app
+    global _closing, _started, _app, _shutdown_worker
     with _lock:
-        for plugin in _active.values():
-            _run(plugin, "shutdown", {})
+        if _closing:
+            return
+        _closing = True
+        live = list(_active.values())
+        for plugin in live:
+            _stop(plugin)
+        _shutdown_worker = threading.Thread(target=_finish, args=(live,), daemon=True)
+        _shutdown_worker.start()
+    _shutdown_worker.join(timeout=5)
+    with _lock:
+        _shutdown_worker = None
         _active.clear()
         _started = False
         _app = None
@@ -500,32 +755,34 @@ def shutdown():
 
 def wants(event):
     with _lock:
-        return any(event in plugin.rules for plugin in _active.values())
+        return any(event in plugin.events for plugin in _active.values())
 
 
 def emit(event, **data):
     with _lock:
         for plugin in _active.values():
-            if event == "messages_stored" and event in plugin.rules:
+            if event not in plugin.events:
+                continue
+            if event == "messages_stored":
                 for record in data["messages"]:
                     senders = record.get("from") or []
-                    _run(plugin, event, {"account_id": data["account_id"], "folder": data["folder"],
-                                         "subject": record.get("subject"),
-                                         "sender": senders[0]["addr"] if senders else ""})
-            elif event == "settings_changed" and event in plugin.rules:
+                    _enqueue(plugin, event, account_id=data["account_id"], folder=data["folder"],
+                             subject=record.get("subject"), sender=senders[0]["addr"] if senders else "")
+            elif event == "settings_changed":
                 for key in data["keys"]:
-                    _run(plugin, event, {"key": key})
+                    _enqueue(plugin, event, key=key)
             else:
-                _run(plugin, event, data)
+                _enqueue(plugin, event, **data)
 
 
 def apply_filter(name, message, **data):
     with _lock:
-        if name == "before_send":
-            data = {**data, "subject": str(message.get("Subject", ""))}
-        for pid in sorted(_active):
-            _run(_active[pid], name, data, message)
-        return message
+        live = sorted(_active.values(), key=lambda plugin: plugin.id)
+    if name == "before_send":
+        data["subject"] = str(message.get("Subject", ""))
+        for plugin in live:
+            _invoke(plugin, name, data, message)
+    return message
 
 
 def info(lang=None):
@@ -537,6 +794,9 @@ def info(lang=None):
             p = found.get(pid)
             live = _active.get(pid)
             entry = _entry(state, pid)
+            saved_origins = entry.get("network_origins", {})
+            saved_origins = saved_origins.get(p.digest, []) if isinstance(saved_origins, dict) and p else []
+            saved_origins = saved_origins if isinstance(saved_origins, list) else []
             enabled = entry.get("enabled") is True
             if not p:
                 status = "removed"
@@ -558,8 +818,14 @@ def info(lang=None):
                 "author": _localize(m.get("author"), lang), "description": _localize(m.get("description"), lang),
                 "homepage": homepage if isinstance(homepage, str) and homepage.startswith(("https://", "http://")) else "",
                 "enabled": enabled and bool(p and p.digest), "running": live is not None, "state": status,
-                "error": p.error if p else None, "status": live.status if live else None,
+                "buttons": [{"id": name, "label": _localize(label, lang)} for name, label in live.buttons.items()]
+                           if live and p and live.digest == p.digest else [],
+                "error": (p.error if p else None) or (live.error if live else None), "status": live.status if live else None,
                 "permissions": sorted(p.scopes) if p else [], "approval": p.digest if p else None,
+                "pending_network_origins": sorted(live.pending_origins) if p and live and p.digest == live.digest else [],
+                "manifest_network_origins": sorted(p.network_origins) if p else [],
+                "network_origins": sorted(set(p.network_origins if p else ())
+                                           | {x for x in saved_origins if isinstance(x, str)}),
                 "previous_permissions": (
                     sorted(live.scopes) if live and (p is None or live.digest != p.digest) else None
                 ),
@@ -574,32 +840,72 @@ def statuses():
         return {pid: plugin.status for pid, plugin in _active.items() if plugin.status}
 
 
-def host_capabilities(plugin_id, approval):
-    """Returns a permission-checking host capability for an active, approved manifest."""
+def status_details():
+    with _lock:
+        return {pid: {"status": plugin.status, "error": plugin.error, "approval": plugin.digest,
+                      "pending_network_origins": sorted(plugin.pending_origins)}
+                for pid, plugin in _active.items()}
+
+
+def action(plugin_id, approval, name):
+    with _lock:
+        plugin = _active.get(plugin_id)
+        _require(plugin and plugin.digest == approval and isinstance(name, str) and name in plugin.buttons,
+                 "action unavailable")
+        _enqueue(plugin, "action", id=name)
+
+
+def _approved_origins(plugin, state):
+    saved = _entry(state, plugin.id).get("network_origins", {})
+    saved = saved.get(plugin.digest, []) if isinstance(saved, dict) else []
+    saved = saved if isinstance(saved, list) else []
+    return set(plugin.network_origins) | {x for x in saved if isinstance(x, str)}
+
+
+def set_network_origin(plugin_id, approval, url, allowed=True):
+    """Adds or removes a user-approved HTTPS origin for an active plugin."""
+    _require(type(allowed) is bool, "invalid origin approval")
+    origin = _normalize_origin(url)
     with _lock:
         plugin = _active.get(plugin_id)
         _require(plugin is not None and plugin.digest == approval, "plugin is not active or approval changed")
-    return HostCapabilities(plugin_id, approval)
+        _require("network.https" in plugin.scopes, "operation requires network.https")
+        _require(allowed or origin not in plugin.network_origins, "origin is declared in the manifest")
+        state = _state()
+        origins = _approved_origins(plugin, state)
+        if allowed:
+            _require(origin in plugin.pending_origins, "the plugin did not request this server")
+            origins.add(origin)
+        else:
+            origins.discard(origin)
+        _save(state, plugin_id, network_origins={plugin.digest: sorted(origins - set(plugin.network_origins))})
+        plugin.pending_origins.discard(origin)
+        _enqueue(plugin, "network_origin_changed", origin=origin, allowed=allowed)
 
 
 def set_enabled(plugin_id, enabled, approval=None):
     _require(ID_RE.fullmatch(plugin_id), "not found")
     with _lock:
+        _require(not _closing, "application is shutting down")
         folder = PLUGINS_DIR / plugin_id
         _require(folder.is_dir() or plugin_id in _active, "not found")
         state = _state()
         if not enabled:
             _save(state, plugin_id, enabled=False)
-            _active.pop(plugin_id, None)
+            live = _active.pop(plugin_id, None)
+            if live:
+                _stop(live)
             return
         p = Plugin(folder)
         _require(p.digest is not None, p.error or "plugin format is not supported")
         _require(approval == p.digest, "plugin has changed; review its permissions again")
+        live = _active.get(plugin_id)
+        if live and live.digest == p.digest:
+            return
+        p.compile()
         _save(state, plugin_id, enabled=True, hash=p.digest, note=None)
         if _started and _app is not None and not _safe_mode:
-            live = _active.get(plugin_id)
-            if live is None or live.digest != p.digest:
-                _activate(p, state)
+            _activate(p, state)
 
 
 def update_settings(plugin_id, approval, values):
@@ -615,3 +921,4 @@ def update_settings(plugin_id, approval, values):
             settings[key] = val
         _save(state, plugin_id, rule_settings=settings)
         plugin.settings = settings
+        _enqueue(plugin, "plugin_settings_changed")

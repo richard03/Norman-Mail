@@ -387,6 +387,17 @@ class UserSync:
             if not (isinstance(gkey, str) and isinstance(stamp, str) and STAMP_RE.match(stamp) and stamp[:13] <= limit):
                 summary["skipped"].append({"section": section, "key": gkey, "reason": "invalid stamp"})
                 continue
+            if deleted and section == "user_folders" and not {"folder_rules", "bayes"} <= allowed:
+                summary["skipped"].append({"section": section, "key": gkey,
+                                           "reason": "deleting a folder also requires folder_rules and bayes"})
+                continue
+            if deleted and section == "accounts" and "snoozes" not in allowed:
+                summary["skipped"].append({"section": section, "key": gkey,
+                                           "reason": "deleting an account also requires snoozes"})
+                continue
+            if section == "settings" and (gkey not in db_module.DEFAULT_SETTINGS or gkey in db_module.LOCAL_SETTINGS):
+                summary["skipped"].append({"section": section, "key": gkey, "reason": "unknown or local setting"})
+                continue
             if not deleted:
                 try:
                     value = json.loads(value)

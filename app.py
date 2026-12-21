@@ -76,6 +76,32 @@ database.usersync.attach_store(store)
 database.usersync.on_changed = lambda: plugins.emit("user_data_changed")
 
 
+class _SyncedAccounts:
+    store = store
+
+    @staticmethod
+    def account_saved(acc_id):
+        drop_connections(acc_id)
+        syncer.clear_error(acc_id)
+
+    @staticmethod
+    def account_deleted(acc_id):
+        drop_connections(acc_id)
+        syncer.clear_error(acc_id)
+        database.delete_account(acc_id)
+
+
+def import_user_data(src, key, *, sections):
+    summary = database.usersync.import_(src, key, _SyncedAccounts, sections=sections)
+    if summary["applied"]:
+        refresh_my_addresses()
+        if "language" in summary["settings"]:
+            i18n.set_language(database.settings()["language"])
+        database.bump()
+        syncer.trigger()
+    return summary
+
+
 def start_background():
     """Spustí synchronizaci na pozadí (volá desktopová aplikace i webový režim)."""
     syncer.start()
@@ -1526,6 +1552,8 @@ def plugins_list():
 
 @app.get("/api/plugins/status")
 def plugins_status():
+    if request.args.get("details") == "1":
+        return jsonify(plugins.status_details())
     return jsonify(plugins.statuses())
 
 
@@ -1544,6 +1572,25 @@ def plugin_settings(plugin_id):
     if not isinstance(data, dict):
         abort(400)
     _plugin_call(plugins.update_settings, plugin_id, data.get("approval"), data.get("values"))
+    return plugins_list()
+
+
+@app.post("/api/plugins/<plugin_id>/action")
+def plugin_action(plugin_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400)
+    _plugin_call(plugins.action, plugin_id, data.get("approval"), data.get("id"))
+    return jsonify(ok=True)
+
+
+@app.put("/api/plugins/<plugin_id>/network-origin")
+def plugin_network_origin(plugin_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400)
+    _plugin_call(plugins.set_network_origin, plugin_id, data.get("approval"), data.get("url"),
+                 data.get("allowed", True))
     return plugins_list()
 
 
