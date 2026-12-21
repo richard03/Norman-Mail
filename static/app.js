@@ -1092,10 +1092,10 @@ function savedToast(res, text) {
 }
 
 /** Prohlížeč (vývojový server): stažení přes odkaz. */
-function browserDownload(href) {
+function browserDownload(href, filename = '') {
   const a = document.createElement('a');
   a.href = href;
-  a.download = '';
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -3562,11 +3562,13 @@ let pluginUpdating = false, pluginSettingsKey = null;
 const PLUGIN_DOT = { loaded: 'ok', changed: 'wait', invalid: 'bad', incompatible: 'bad', legacy: 'bad' };
 const pluginById = id => pluginsInfo?.plugins.find(p => p.id === id);
 const pluginDialog = $('#pluginDialog');
-let pluginDialogReturnFocus = null;
+let pluginDialogContext = null;
+const MAX_PLUGIN_FILE = 64 * 1024;
 
 function closePluginPage() {
   pluginRequest++;
   clearTimeout(pluginTimer);
+  pluginDialogContext = null;
   if (pluginDialog.open) pluginDialog.close();
   pluginSettingsKey = null;
   $('#pluginSettingsFields').replaceChildren();
@@ -3607,11 +3609,43 @@ function renderPluginStatus(status) {
   if (note.textContent !== (status || '')) note.textContent = status || '';
 }
 
-function showPluginDialog(plugin, dialog, actionName) {
+function renderPluginFile(file) {
+  const row = document.createElement('p');
+  row.className = 'plugin-dialog-file';
+  const filename = document.createElement('span');
+  filename.textContent = file.name;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'btn';
+  button.textContent = t('common.save');
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      if (desktop()) {
+        const reply = await desktop().save_plugin_file(file);
+        savedToast(reply, result => t('message.saved', {path: result.path}));
+      } else {
+        const bytes = Uint8Array.from(atob(file.base64), char => char.charCodeAt(0));
+        const url = URL.createObjectURL(new Blob([bytes], {type: 'application/octet-stream'}));
+        browserDownload(url, file.name);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  row.append(filename, button);
+  return row;
+}
+
+function showPluginDialog(plugin, dialog, pending) {
   $('#pluginDialogSource').textContent = plugin.name;
   $('#pluginDialogTitle').textContent = dialog.title;
   $('#pluginDialogItems').replaceChildren(...dialog.items.map(item => {
     if (item.type === 'separator') return document.createElement('hr');
+    if (item.type === 'file') return renderPluginFile(item.file);
     if (item.type === 'text_field') {
       const label = document.createElement('label');
       const input = document.createElement('input');
@@ -3631,11 +3665,14 @@ function showPluginDialog(plugin, dialog, actionName) {
     }
     return paragraph;
   }));
-  pluginDialogReturnFocus = () => {
-    if (settingsPlugin === plugin.id) $(
-      '#pluginButtons button[data-plugin-action="' + actionName + '"]',
-    )?.focus();
-  };
+  const confirm = $('#pluginDialogConfirm');
+  const close = $('#pluginDialogClose');
+  confirm.hidden = !dialog.confirm;
+  confirm.textContent = dialog.confirm?.label || t('confirm.continue');
+  close.textContent = dialog.confirm ? dialog.confirm.cancel_label || t('common.cancel') : t('common.close');
+  close.classList.toggle('primary', !dialog.confirm);
+  pluginDialogContext = {plugin, pending, confirm: dialog.confirm};
+  pluginDialog.returnValue = '';
   pluginDialog.showModal();
 }
 
@@ -3643,8 +3680,20 @@ pluginDialog.addEventListener('close', () => {
   $('#pluginDialogTitle').textContent = '';
   $('#pluginDialogSource').textContent = '';
   $('#pluginDialogItems').replaceChildren();
-  pluginDialogReturnFocus?.();
-  pluginDialogReturnFocus = null;
+  const context = pluginDialogContext;
+  pluginDialogContext = null;
+  if (!context || settingsPlugin !== context.plugin.id || !$('#settingsDialog').open) return;
+  const {plugin, pending, confirm} = context;
+  const opener = $('#pluginButtons button[data-plugin-action="' + pending.name + '"]');
+  if (opener?.closest('details') && !opener.closest('details').open) {
+    opener.closest('details').querySelector('summary').focus();
+  } else {
+    opener?.focus();
+  }
+  const choice = pluginDialog.returnValue === 'confirm' ? 'confirm' : 'cancel';
+  if (choice === 'confirm' ? confirm?.action : confirm?.cancel_action) {
+    submitPluginAction(plugin, pending.name, 'dialog-response', () => ({action_id: pending.id, choice}));
+  }
 });
 
 async function pollPluginStatus(request, id) {
@@ -3661,16 +3710,19 @@ async function pollPluginStatus(request, id) {
     if (current) renderPluginError(current.error);
     if (plugin && !pluginUpdating) {
       const buttons = current?.buttons || [];
+      const groups = current?.action_groups || [];
       const message = current?.action_message || '';
       const result = pending?.id ? current?.action_results?.[pending.id] : null;
       if (pending && pending === plugin.pendingAction && (result || !current)) {
         plugin.pendingAction = null;
         plugin.actionError = result?.error || ((!result || result.failed) ? t('plugins.actionFailed') : '');
         renderPluginActionFeedback(plugin);
-        if (result?.dialog) showPluginDialog(plugin, result.dialog, pending.name);
+        if (result?.dialog) showPluginDialog(plugin, result.dialog, pending);
       }
-      if (message !== plugin.action_message || JSON.stringify(buttons) !== JSON.stringify(plugin.buttons)) {
+      if (message !== plugin.action_message || JSON.stringify(buttons) !== JSON.stringify(plugin.buttons)
+          || JSON.stringify(groups) !== JSON.stringify(plugin.action_groups || [])) {
         plugin.buttons = buttons;
+        plugin.action_groups = groups;
         plugin.action_message = message;
         renderPluginActions(plugin);
       }
@@ -3807,59 +3859,224 @@ function renderPluginActionFeedback(plugin) {
   error.textContent = plugin.actionError || '';
 }
 
-function renderPluginActions(p) {
-  $('#pluginActionMessage').textContent = p.action_message || '';
-  const buttons = $('#pluginButtons');
-  renderPluginActionFeedback(p);
-  buttons.replaceChildren(...p.buttons.map(action => {
-    const button = document.createElement('button');
-    button.type = 'submit';
-    button.className = 'btn';
-    button.textContent = action.label;
-    button.dataset.pluginAction = action.id;
-    const form = document.createElement('form');
-    form.autocomplete = 'off';
-    for (const field of action.inputs || []) {
+function renderPluginActionField(field, actionName, form) {
+  const name = 'plugin-input-' + actionName + '-' + field.id;
+  const wrapper = document.createElement('div');
+  wrapper.className = 'plugin-code-field';
+  const type = field.type || 'password';
+  if (type === 'radio') {
+    const group = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    legend.textContent = field.label;
+    group.append(legend);
+    for (const choice of field.options) {
       const label = document.createElement('label');
+      label.className = 'option';
       const input = document.createElement('input');
-      input.type = field.type === 'text' ? 'text' : 'password';
+      input.type = 'radio';
       input.name = field.id;
-      input.autocomplete = 'off';
-      input.maxLength = 256;
+      input.value = choice.value;
       input.required = true;
-      input.id = 'plugin-input-' + action.id + '-' + field.id;
-      label.htmlFor = input.id;
-      label.textContent = field.label;
-      const wrapper = document.createElement('div');
-      wrapper.className = 'plugin-code-field';
-      wrapper.append(label, input.type === 'password' ? passwordControl(input, form) : input);
-      form.append(wrapper);
+      label.append(input, choice.label);
+      group.append(label);
     }
-    form.append(button);
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      if (p.pendingAction) return;
-      const values = Object.fromEntries(new FormData(form));
-      form.reset();
-      const pending = { name: action.id };
-      p.pendingAction = pending;
-      p.actionError = '';
-      renderPluginActionFeedback(p);
-      try {
-        const reply = await api('/api/plugins/' + enc(p.id) + '/action', {
-          method: 'POST', body: { approval: p.approval, id: action.id, values },
-        });
-        pending.id = reply.action_id;
-        if (!pending.id) throw new Error(t('plugins.actionFailed'));
-      } catch (err) {
-        if (p.pendingAction !== pending) return;
-        p.pendingAction = null;
-        p.actionError = err.message;
-        if (pluginById(p.id) === p && settingsPlugin === p.id) renderPluginActionFeedback(p);
-      }
+    wrapper.append(group);
+    return wrapper;
+  }
+
+  const label = document.createElement('label');
+  label.htmlFor = name;
+  label.textContent = field.label;
+  const input = document.createElement(
+    type === 'select' ? 'select' : type === 'textarea' ? 'textarea' : 'input',
+  );
+  input.id = name;
+  input.name = field.id;
+  input.required = true;
+  if (type === 'select') {
+    input.append(...field.options.map(choice => new Option(choice.label, choice.value)));
+  } else if (type === 'textarea') {
+    input.rows = 3;
+    input.maxLength = 4096;
+  } else {
+    input.type = type === 'switch' ? 'checkbox' : type;
+    input.autocomplete = 'off';
+    if (type === 'number') input.step = 'any';
+    if (type === 'text' || type === 'password') input.maxLength = 256;
+  }
+  if (input.type === 'checkbox') {
+    input.required = false;
+    label.className = 'option';
+    if (type === 'switch') input.setAttribute('role', 'switch');
+    label.prepend(input);
+    wrapper.append(label);
+  } else {
+    wrapper.append(label, type === 'password' ? passwordControl(input, form) : input);
+  }
+  return wrapper;
+}
+
+async function pluginActionValues(action, form) {
+  const data = new FormData(form);
+  return Object.fromEntries(await Promise.all(action.inputs.map(async field => {
+    let value = data.get(field.id);
+    if (field.type === 'checkbox' || field.type === 'switch') {
+      value = data.has(field.id);
+    } else if (field.type === 'number') {
+      value = form.elements.namedItem(field.id).valueAsNumber;
+    } else if (field.type === 'file') {
+      if (value.size > MAX_PLUGIN_FILE) throw new Error(t('plugins.fileTooLarge'));
+      const bytes = new Uint8Array(await value.arrayBuffer());
+      value = {name: value.name, base64: btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))};
+    }
+    return [field.id, value];
+  })));
+}
+
+async function submitPluginAction(plugin, name, endpoint, readPayload) {
+  if (plugin.pendingAction || pluginById(plugin.id) !== plugin || settingsPlugin !== plugin.id) return;
+  const pending = {name};
+  plugin.pendingAction = pending;
+  plugin.actionError = '';
+  renderPluginActionFeedback(plugin);
+  try {
+    const payload = await readPayload();
+    if (pluginById(plugin.id) !== plugin || settingsPlugin !== plugin.id || !$('#settingsDialog').open) {
+      plugin.pendingAction = null;
+      return;
+    }
+    const reply = await api('/api/plugins/' + enc(plugin.id) + '/' + endpoint, {
+      method: 'POST', body: {approval: plugin.approval, ...payload},
     });
-    return form;
-  }));
+    pending.id = reply.action_id;
+    if (!pending.id) throw new Error(t('plugins.actionFailed'));
+  } catch (error) {
+    if (plugin.pendingAction !== pending) return;
+    plugin.pendingAction = null;
+    plugin.actionError = error.message;
+    if (pluginById(plugin.id) === plugin && settingsPlugin === plugin.id) renderPluginActionFeedback(plugin);
+  }
+}
+
+function renderPluginActionForm(plugin, action) {
+  const button = document.createElement('button');
+  button.type = 'submit';
+  button.className = 'btn';
+  button.textContent = action.label;
+  button.dataset.pluginAction = action.id;
+  const form = document.createElement('form');
+  form.autocomplete = 'off';
+  form.append(...action.inputs.map(field => renderPluginActionField(field, action.id, form)), button);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    submitPluginAction(plugin, action.id, 'action', async () => {
+      const values = await pluginActionValues(action, form);
+      form.reset();
+      return {id: action.id, values};
+    });
+  });
+  return form;
+}
+
+function renderPluginTabs(plugin, tabs, forms) {
+  const block = document.createElement('div');
+  block.className = 'plugin-action-tabs';
+  const strip = document.createElement('div');
+  strip.className = 'gmail-tabs';
+  strip.setAttribute('role', 'tablist');
+  strip.setAttribute('aria-label', plugin.name);
+  block.append(strip);
+  const buttons = [];
+  const panels = [];
+  for (const tab of tabs) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = 'plugin-tab-' + tab.id;
+    button.textContent = tab.label;
+    button.setAttribute('role', 'tab');
+    const panel = document.createElement('div');
+    panel.className = 'plugin-action-panel';
+    panel.id = 'plugin-tab-panel-' + tab.id;
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', button.id);
+    panel.append(...tab.actions.map(id => forms.get(id)));
+    button.setAttribute('aria-controls', panel.id);
+    buttons.push(button);
+    panels.push(panel);
+    strip.append(button);
+    block.append(panel);
+  }
+  function select(index, focus = false) {
+    plugin.selectedTab = tabs[index].id;
+    buttons.forEach((button, pos) => {
+      const active = pos === index;
+      button.tabIndex = active ? 0 : -1;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', String(active));
+      panels[pos].hidden = !active;
+    });
+    if (focus) buttons[index].focus();
+  }
+  buttons.forEach((button, index) => {
+    button.addEventListener('click', () => select(index));
+    button.addEventListener('keydown', event => {
+      const count = buttons.length;
+      const destinations = {ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count,
+                            Home: 0, End: count - 1};
+      if (!Object.hasOwn(destinations, event.key)) return;
+      event.preventDefault();
+      select(destinations[event.key], true);
+    });
+  });
+  select(Math.max(0, tabs.findIndex(tab => tab.id === plugin.selectedTab)));
+  return block;
+}
+
+function renderPluginMenu(group, forms) {
+  const menu = document.createElement('details');
+  menu.className = 'plugin-action-menu';
+  const summary = document.createElement('summary');
+  summary.className = 'btn';
+  summary.textContent = group.label;
+  const panel = document.createElement('div');
+  panel.className = 'menu';
+  panel.append(...group.actions.map(id => forms.get(id)));
+  menu.append(summary, panel);
+  menu.addEventListener('contextmenu', event => {
+    if (event.target !== summary) return;
+    event.preventDefault();
+    menu.open = true;
+    summary.focus();
+  });
+  menu.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !menu.open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    menu.open = false;
+    summary.focus();
+  });
+  return menu;
+}
+
+document.addEventListener('pointerdown', event => {
+  for (const menu of document.querySelectorAll('#pluginButtons .plugin-action-menu[open]')) {
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+});
+
+function renderPluginActions(plugin) {
+  $('#pluginActionMessage').textContent = plugin.action_message || '';
+  const groups = plugin.action_groups || [];
+  const grouped = new Set(groups.flatMap(group => group.actions));
+  const forms = new Map(plugin.buttons.map(action => [action.id, renderPluginActionForm(plugin, action)]));
+  const items = [...forms].filter(([id]) => !grouped.has(id)).map(([, form]) => form);
+  const tabs = groups.filter(group => group.type === 'tab');
+  if (tabs.length) items.push(renderPluginTabs(plugin, tabs, forms));
+  for (const group of groups.filter(group => group.type === 'menu')) {
+    items.push(renderPluginMenu(group, forms));
+  }
+  $('#pluginButtons').replaceChildren(...items);
+  renderPluginActionFeedback(plugin);
 }
 
 async function setPluginEnabled(plugin, enabled) {

@@ -1,4 +1,5 @@
 """Norman Mail WebAssembly plugin host."""
+import base64
 import hashlib
 import json
 import logging
@@ -25,6 +26,11 @@ STATE_FILE = DATA_DIR / "plugins.json"
 MANIFEST = "plugin.json"
 MAX_MANIFEST = 64 * 1024
 MAX_TEXT = 256
+MAX_MULTILINE = 4096
+MAX_UI_FILE = 64 * 1024
+CHOICE_FIELDS = {"select", "radio"}
+CHECK_FIELDS = {"checkbox", "switch"}
+ACTION_FIELDS = CHOICE_FIELDS | CHECK_FIELDS | {"text", "password", "number", "textarea", "file"}
 ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 HEADER_RE = re.compile(r"X-[A-Za-z0-9-]{1,60}", re.IGNORECASE | re.ASCII)
 SECTION_GROUP = {
@@ -357,11 +363,87 @@ def _localize(value, lang):
     return value or ""
 
 
-def _dialog(request):
-    _require(request.keys() == {"op", "title", "items"}, "invalid dialog")
+def _action_field(field):
+    if not isinstance(field, dict) or ("type" not in field and "label" not in field):
+        _local_text(field, "action field label")
+        return
+    kind = field.get("type")
+    _require(isinstance(kind, str) and kind in ACTION_FIELDS, "invalid action field type")
+    keys = {"type", "label", "options"} if kind in CHOICE_FIELDS else {"type", "label"}
+    _require(field.keys() == keys, "invalid action field")
+    _local_text(field["label"], "action field label")
+    if kind in CHOICE_FIELDS:
+        options = field["options"]
+        _require(isinstance(options, dict) and 1 <= len(options) <= 16, "invalid action field choices")
+        for value, label in options.items():
+            _text(value, "choice value")
+            _local_text(label, "choice label")
+
+
+def _field_details(key, field, lang):
+    if not isinstance(field, dict) or "type" not in field:
+        return {"id": key, "label": _localize(field, lang)}
+    details = {"id": key, "type": field["type"], "label": _localize(field["label"], lang)}
+    if "options" in field:
+        details["options"] = [{"value": value, "label": _localize(label, lang)}
+                              for value, label in field["options"].items()]
+    return details
+
+
+def ui_file(value):
+    """Validate a bounded file envelope shared by the action ABI and the save bridge."""
+    _require(isinstance(value, dict) and value.keys() == {"name", "base64"}, "invalid file")
+    name, encoded = value["name"], value["base64"]
+    _text(name, "file name")
+    _require(name not in (".", "..") and "/" not in name and "\\" not in name, "invalid file name")
+    _require(isinstance(encoded, str) and len(encoded) <= (MAX_UI_FILE + 2) // 3 * 4, "file too large")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise PluginError("invalid file encoding") from None
+    _require(len(data) <= MAX_UI_FILE, "file too large")
+    return name, data
+
+
+def _check_action_value(field, value):
+    kind = field.get("type") if isinstance(field, dict) else None
+    if kind in CHOICE_FIELDS:
+        _require(isinstance(value, str) and value in field["options"], "invalid action choice")
+    elif kind in CHECK_FIELDS:
+        _require(type(value) is bool, "invalid action checkbox")
+    elif kind == "number":
+        _require(type(value) in (int, float) and abs(value) <= 2**53 - 1, "invalid action number")
+    elif kind == "textarea":
+        _require(isinstance(value, str) and len(value) <= MAX_MULTILINE and bool(value.strip())
+                 and not any((ord(c) < 32 and c not in "\t\n\r") or 127 <= ord(c) <= 159
+                             or 0xD800 <= ord(c) <= 0xDFFF for c in value), "invalid action text")
+    elif kind == "file":
+        ui_file(value)
+    else:
+        _text(value, "action input")
+
+
+def _action_groups(groups, buttons):
+    _require(isinstance(groups, dict) and len(groups) <= 16, "invalid action groups")
+    assigned = set()
+    for key, group in groups.items():
+        _require(ID_RE.fullmatch(key) and isinstance(group, dict) and group.keys() == {"type", "label", "actions"}
+                 and group["type"] in ("tab", "menu"), "invalid action group")
+        _local_text(group["label"], "action group label")
+        actions = group["actions"]
+        _require(isinstance(actions, list) and 1 <= len(actions) <= len(buttons), "invalid grouped actions")
+        for action in actions:
+            _require(isinstance(action, str) and action in buttons and action not in assigned,
+                     "invalid grouped action")
+            assigned.add(action)
+
+
+def _dialog(request, plugin):
+    _require({"op", "title", "items"} <= request.keys() <= {"op", "title", "items", "confirm"}, "invalid dialog")
     _local_text(request["title"], "dialog title")
     items = request["items"]
     _require(isinstance(items, list) and 1 <= len(items) <= 12, "invalid dialog items")
+    has_file = False
     for item in items:
         _require(isinstance(item, dict), "invalid dialog item")
         kind = item.get("type")
@@ -371,16 +453,37 @@ def _dialog(request):
             _require(item.keys() == {"type", "label", "value"}, "invalid dialog text field")
             _local_text(item["label"], "dialog field label")
             _text(item["value"], "dialog field value", empty=True)
+        elif kind == "file":
+            _require(not has_file and item.keys() == {"type", "file"}, "invalid dialog file")
+            ui_file(item["file"])
+            has_file = True
         else:
             _require(kind in ("text", "code") and item.keys() == {"type", "text"}, "invalid dialog text")
             _local_text(item["text"], "dialog text")
-    return {"title": request["title"], "items": items}
+    dialog = {"title": request["title"], "items": items}
+    if "confirm" in request:
+        confirm = request["confirm"]
+        _require(isinstance(confirm, dict) and {"action"} <= confirm.keys()
+                 <= {"action", "label", "cancel_action", "cancel_label"}, "invalid dialog confirmation")
+        for key in ("action", "cancel_action"):
+            if key in confirm:
+                action = confirm[key]
+                _require(isinstance(action, str) and action in plugin.dialog_actions, "invalid dialog action")
+        for key in ("label", "cancel_label"):
+            if key in confirm:
+                _local_text(confirm[key], "dialog button label")
+        dialog["confirm"] = confirm
+    return dialog
 
 
 def _dialog_details(dialog, lang):
-    return {"title": _localize(dialog["title"], lang),
-            "items": [{key: _localize(value, lang) if key in ("label", "text") else value
-                       for key, value in item.items()} for item in dialog["items"]]}
+    details = {"title": _localize(dialog["title"], lang),
+               "items": [{key: _localize(value, lang) if key in ("label", "text") else value
+                          for key, value in item.items()} for item in dialog["items"]]}
+    if "confirm" in dialog:
+        details["confirm"] = {key: _localize(value, lang) if key.endswith("label") else value
+                              for key, value in dialog["confirm"].items()}
+    return details
 
 
 def _version_tuple(value):
@@ -406,6 +509,8 @@ class Plugin:
         self.events = frozenset()
         self.buttons = {}
         self.action_inputs = {}
+        self.action_groups = {}
+        self.dialog_actions = frozenset()
         self.action_visibility = None
         self.action_state_set = False
         self.condition = threading.Condition()
@@ -481,18 +586,24 @@ class Plugin:
         for name, label in buttons.items():
             _require(ID_RE.fullmatch(name), "invalid button id")
             _local_text(label, "button")
+        dialog_actions = m.get("dialog_actions", [])
+        _require(isinstance(dialog_actions, list) and len(dialog_actions) <= 16
+                 and all(isinstance(name, str) and ID_RE.fullmatch(name) and name not in buttons
+                         for name in dialog_actions)
+                 and len(set(dialog_actions)) == len(dialog_actions)
+                 and (not dialog_actions or "action" in events), "invalid dialog actions")
+        self.dialog_actions = frozenset(dialog_actions)
         inputs = m.get("action_inputs", {})
         _require(isinstance(inputs, dict) and inputs.keys() <= buttons.keys(), "invalid action inputs")
         for fields in inputs.values():
             _require(isinstance(fields, dict) and 1 <= len(fields) <= 4, "invalid action fields")
             for key, field in fields.items():
                 _require(ID_RE.fullmatch(key), "invalid action field id")
-                label = field
-                if isinstance(field, dict) and ("type" in field or "label" in field):
-                    _require(field.keys() == {"type", "label"} and field["type"] in ("text", "password"),
-                             "invalid action field")
-                    label = field["label"]
-                _local_text(label, "action field label")
+                _action_field(field)
+            _require(sum(isinstance(field, dict) and field.get("type") == "file" for field in fields.values()) <= 1,
+                     "only one file per action")
+        self.action_groups = m.get("action_groups", {})
+        _action_groups(self.action_groups, buttons)
         visibility = m.get("action_visibility")
         if "action_visibility" in m:
             _require(isinstance(visibility, dict) and {"state_key", "when_empty", "when_set"} <= visibility.keys()
@@ -531,13 +642,16 @@ class Plugin:
         return self.action_visibility["when_set" if self.action_state_set else "when_empty"]
 
     def action_details(self, lang):
+        visible = self.visible_actions()
         return {
             "buttons": [{"id": name, "label": _localize(self.buttons[name], lang),
-                         "inputs": [{"id": key, "label": _localize(field["label"], lang), "type": field["type"]}
-                                    if isinstance(field, dict) and "type" in field
-                                    else {"id": key, "label": _localize(field, lang)}
+                         "inputs": [_field_details(key, field, lang)
                                     for key, field in self.action_inputs.get(name, {}).items()]}
-                        for name in self.visible_actions()],
+                        for name in visible],
+            "action_groups": [{"id": key, "type": group["type"], "label": _localize(group["label"], lang),
+                               "actions": [action for action in group["actions"] if action in visible]}
+                              for key, group in self.action_groups.items()
+                              if any(action in visible for action in group["actions"])],
             "action_message": _localize(self.action_visibility.get("when_set_message"), lang)
                               if self.action_state_set else "",
         }
@@ -642,7 +756,7 @@ class Invocation:
         _require(self.message is None, "blocking operation in before_send")
         if op == "dialog":
             _require(self.interactive and self.dialog is None, "dialog requires a user action")
-            self.dialog = _dialog(req)
+            self.dialog = _dialog(req, self.plugin)
             return
         if op == "load_state":
             return self.host.load_state()
@@ -934,7 +1048,7 @@ def info(lang=None):
                 "homepage": homepage if isinstance(homepage, str) and homepage.startswith(("https://", "http://")) else "",
                 "enabled": enabled and bool(p and p.digest), "running": live is not None, "state": status,
                 **(live.action_details(lang) if live and p and live.digest == p.digest
-                   else {"buttons": [], "action_message": ""}),
+                   else {"buttons": [], "action_groups": [], "action_message": ""}),
                 "error": (p.error if p else None) or (live.error if live else None), "status": live.status if live else None,
                 "permissions": sorted(p.scopes) if p else [], "approval": p.digest if p else None,
                 "pending_network_origins": sorted(live.pending_origins) if p and live and p.digest == live.digest else [],
@@ -961,14 +1075,27 @@ def status_details(lang=None, action_id=None):
         for pid, plugin in _active.items():
             results = {}
             for key, result in plugin.action_results.items():
+                if key != action_id and ("dialog" in result or "reply" in result):
+                    continue
                 public = {"error": result["error"], "failed": result["failed"]}
                 if key == action_id and "dialog" in result:
-                    public["dialog"] = _dialog_details(result.pop("dialog"), lang)
+                    dialog = result.pop("dialog")
+                    public["dialog"] = _dialog_details(dialog, lang)
+                    if "confirm" in dialog:
+                        result["reply"] = (dialog["confirm"], time.monotonic() + 600)
                 results[key] = public
             details[pid] = {"status": plugin.status, "error": plugin.error, "approval": plugin.digest,
                             "pending_network_origins": sorted(plugin.pending_origins), "action_results": results,
                             **plugin.action_details(lang)}
         return details
+
+
+def _start_action(plugin, name, values):
+    _require(not _closing and "action" in plugin.events, "action unavailable")
+    action_id = secrets.token_hex(16)
+    _require(_enqueue(plugin, "action", id=name, values=dict(values),
+                      _expires=time.monotonic() + 60, _action_id=action_id), "action unavailable")
+    return action_id
 
 
 def action(plugin_id, approval, name, values=None):
@@ -979,13 +1106,23 @@ def action(plugin_id, approval, name, values=None):
         fields = plugin.action_inputs.get(name, {})
         values = {} if values is None else values
         _require(isinstance(values, dict) and values.keys() == fields.keys(), "invalid action input")
-        for value in values.values():
-            _text(value, "action input")
-        _require(not _closing and "action" in plugin.events, "action unavailable")
-        action_id = secrets.token_hex(16)
-        _require(_enqueue(plugin, "action", id=name, values=dict(values),
-                          _expires=time.monotonic() + 60, _action_id=action_id), "action unavailable")
-        return action_id
+        for key, field in fields.items():
+            _check_action_value(field, values[key])
+        return _start_action(plugin, name, values)
+
+
+def dialog_response(plugin_id, approval, action_id, choice):
+    with _lock:
+        plugin = _active.get(plugin_id)
+        _require(plugin and plugin.digest == approval and isinstance(action_id, str)
+                 and choice in ("confirm", "cancel"), "dialog unavailable")
+        result = plugin.action_results.get(action_id, {})
+        reply = result.get("reply")
+        _require(reply is not None and time.monotonic() < reply[1], "dialog unavailable")
+        name = reply[0].get("action" if choice == "confirm" else "cancel_action")
+        next_id = _start_action(plugin, name, {}) if name else None
+        del result["reply"]
+        return next_id
 
 
 def _approved_origins(plugin, state):

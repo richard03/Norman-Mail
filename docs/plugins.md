@@ -83,11 +83,37 @@ V `events` uveďte jména požadovaných událostí. Hostitel předá jen pole d
 
 ### Jednorázové vstupy akcí
 
-Volitelný objekt `action_inputs` určuje pole pro konkrétní tlačítko. Například `{"connect":{"code":{"cs":"Párovací kód","en":"Pairing code"}}}` přidá k tlačítku `connect` maskované pole. Pole lze popsat také objektem `{"type":"text","label":"Název"}` pro obyčejné editovatelné pole nebo zadat `"type":"password"` pro maskované pole. `label` může být slovník překladů. Každá akce může mít až čtyři povinné hodnoty, každou nejvýše 256 znaků. Aplikace po odeslání formulář vyčistí a zpřístupní hodnoty jen v `data.values` odpovídající události `action`. Hodnoty se nepřidávají k nastavení ani k odpovědi rozhraní. Čekající vstup po 60 sekundách vyprší. Modul zodpovídá za to, kam hodnoty odešle a zda je použije při dalších operacích.
+Volitelný objekt `action_inputs` určuje až čtyři pole pro konkrétní tlačítko. Například `{"connect":{"code":{"cs":"Párovací kód","en":"Pairing code"}}}` přidá k tlačítku `connect` maskované pole. Pro další typy použijte objekt s `type` a `label`. Popisky mohou být text nebo slovník překladů.
+
+| `type` | Prvek | Hodnota v události |
+|---|---|---|
+| `text`, `password` | Jednořádkové nebo maskované pole | Text do 256 znaků |
+| `textarea` | Víceřádkové pole | Text do 4096 znaků |
+| `number` | Číselné pole | Číslo v rozsahu ±(2⁵³ − 1) |
+| `checkbox`, `switch` | Zaškrtávátko nebo přepínač | `true` nebo `false` |
+| `select`, `radio` | Rozbalovací seznam nebo výběr jedné možnosti | Klíč vybrané možnosti z objektu `options` |
+| `file` | Výběr jednoho souboru do 64 KiB | Objekt `{"name":"data.txt","base64":"YWJj"}` |
+
+U `select` a `radio` přidejte `options` s jednou až šestnácti možnostmi. Například `{"type":"radio","label":"Formát","options":{"text":"Text","json":"JSON"}}`. Akce může obsahovat jeden výběr souboru. Plugin dostane název a obsah vybraného souboru bez místní cesty.
+
+Aplikace po odeslání formulář vyčistí a zpřístupní hodnoty jen v `data.values` odpovídající události `action`. Hodnoty se nepřidávají k nastavení ani k odpovědi rozhraní. Čekající vstup po 60 sekundách vyprší.
+
+### Záložky a nabídky akcí
+
+Volitelný objekt `action_groups` seskupuje akce v detailu pluginu. Každá skupina má `type` (`tab` nebo `menu`), popisek `label` a pole `actions` s ID akcí z `buttons`. Akce bez skupiny se zobrazí samostatně. Každá akce může být v jedné skupině. Rozložení respektuje `action_visibility` a skupiny bez viditelných akcí se skryjí.
+
+```json
+{
+  "action_groups": {
+    "import": {"type":"tab","label":"Import","actions":["load"]},
+    "export": {"type":"menu","label":"Export","actions":["save","preview"]}
+  }
+}
+```
 
 ### Dialog po akci
 
-V reakci na kliknutí může plugin odeslat jednu operaci `dialog`. Po úspěšném dokončení akce aplikace zobrazí název pluginu, dodaný obsah a tlačítko **Zavřít**. Dialog nemá vlastní HTML, skripty ani zpracování při zavření.
+V reakci na kliknutí může plugin odeslat jednu operaci `dialog`. Po úspěšném dokončení akce aplikace zobrazí název pluginu, dodaný obsah a tlačítko **Zavřít**. Dialog vykresluje aplikace z deklarovaných prvků.
 
 ```json
 {
@@ -103,6 +129,10 @@ V reakci na kliknutí může plugin odeslat jednu operaci `dialog`. Po úspěšn
 ```
 
 `items` obsahuje 1 až 12 prvků. `text` zobrazí odstavec, `code` zvýrazní krátkou hodnotu, `separator` vytvoří vodorovný oddělovač a `text_field` zobrazí pole s hodnotou určenou ke čtení a kopírování. Nadpis, popisky a texty mohou mít překlady. Pro editovatelný vstup použijte `action_inputs`.
+
+Prvek `{"type":"file","file":{"name":"data.txt","base64":"YWJj"}}` přidá tlačítko **Uložit** pro jeden soubor do 64 KiB. V desktopové aplikaci uživatel vybere cílovou cestu v systémovém dialogu. Vývojový server použije stažení v prohlížeči.
+
+Volitelné `confirm` změní dialog na potvrzení s volbami **Pokračovat** a **Zrušit**. Například `{"action":"apply","label":"Použít","cancel_action":"discard","cancel_label":"Zahodit"}` spustí při potvrzení akci `apply` a při zrušení akci `discard`. Povinné je pouze `action`. Odkázaná ID (nejvýše 16 na plugin) deklarujte v manifestu v poli `dialog_actions`, odděleně od obyčejných tlačítek. Výsledek dorazí jednou jako nová událost `action` s příslušným ID a prázdným `values`. Volbu lze odeslat do deseti minut od doručení dialogu.
 
 ### Viditelnost akcí
 

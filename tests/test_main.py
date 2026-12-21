@@ -107,6 +107,21 @@ class ApiTest(unittest.TestCase):
         self.assertIn("error", self.api.save_attachment("neni", "INBOX", self.uid, 1))
         self.assertIn("error", self.api.save_attachment("a", "INBOX", 999, 1))
 
+    def test_save_plugin_file_uses_destination_from_picker(self):
+        target = self.dir / "chosen.txt"
+        file = {"name": "suggested.txt", "base64": "YWJj"}
+        self.window.create_file_dialog.return_value = [str(target)]
+        self.assertTrue(self.api.save_plugin_file(file)["ok"])
+        self.assertEqual(target.read_bytes(), b"abc")
+        self.window.create_file_dialog.assert_called_once_with(main.webview.FileDialog.SAVE,
+                                                               save_filename="suggested.txt")
+        self.window.create_file_dialog.reset_mock(return_value=True)
+        self.window.create_file_dialog.return_value = None
+        self.assertEqual(self.api.save_plugin_file(file), {"ok": False})
+        self.window.create_file_dialog.reset_mock()
+        self.assertIn("error", self.api.save_plugin_file(dict(file, name="../name.txt")))
+        self.window.create_file_dialog.assert_not_called()
+
     def test_open_attachment(self):
         with mock.patch.object(main, "OPEN_DIR", self.dir / "open"), mock.patch.object(main, "open_file") as op:
             res = self.api.open_attachment("a", "INBOX", self.uid, 1)

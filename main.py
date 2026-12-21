@@ -270,16 +270,18 @@ class Api:
         except Exception as e:
             return {"error": mail.friendly_error(e)}
 
+    def _save_file(self, filename, data):
+        path = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=filename)
+        if not path:
+            return {"ok": False}
+        path = path if isinstance(path, str) else path[0]
+        Path(path).write_bytes(data)
+        mark_from_internet(path)
+        return {"ok": True, "path": path}
+
     def save_attachment(self, acc_id, folder, uid, index):
         try:
-            filename, data = self._attachment(acc_id, folder, uid, index)
-            path = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=filename)
-            if not path:
-                return {"ok": False}
-            path = path if isinstance(path, str) else path[0]
-            Path(path).write_bytes(data)
-            mark_from_internet(path)
-            return {"ok": True, "path": path}
+            return self._save_file(*self._attachment(acc_id, folder, uid, index))
         except Exception as e:
             return {"error": mail.friendly_error(e)}
 
@@ -288,13 +290,14 @@ class Api:
         try:
             with server_app.app.app_context():
                 filename, data = server_app.export_message(acc_id, folder, int(uid), fmt)
-            path = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=filename)
-            if not path:
-                return {"ok": False}
-            path = path if isinstance(path, str) else path[0]
-            Path(path).write_bytes(data)
-            mark_from_internet(path)
-            return {"ok": True, "path": path}
+            return self._save_file(filename, data)
+        except Exception as e:
+            return {"error": mail.friendly_error(e)}
+
+    def save_plugin_file(self, value):
+        try:
+            filename, data = plugins.ui_file(value)
+            return self._save_file(mail.clean_filename(filename), data)
         except Exception as e:
             return {"error": mail.friendly_error(e)}
 

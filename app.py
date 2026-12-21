@@ -1586,6 +1586,16 @@ def plugin_action(plugin_id):
     return jsonify(ok=True, action_id=action_id)
 
 
+@app.post("/api/plugins/<plugin_id>/dialog-response")
+def plugin_dialog_response(plugin_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400)
+    action_id = _plugin_call(plugins.dialog_response, plugin_id, data.get("approval"),
+                             data.get("action_id"), data.get("choice"))
+    return jsonify(ok=True, action_id=action_id)
+
+
 @app.put("/api/plugins/<plugin_id>/network-origin")
 def plugin_network_origin(plugin_id):
     data = request.get_json(silent=True)

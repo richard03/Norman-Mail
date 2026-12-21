@@ -99,8 +99,8 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         action_id = response.json["action_id"]
         endpoint = "/api/plugins/status?details=1"
-        self.wait_for(lambda: action_id in self.client.get(endpoint).json["test"]["action_results"])
-        self.assertNotIn("dialog", self.client.get(endpoint).json["test"]["action_results"][action_id])
+        self.wait_for(lambda: action_id in plugins._active["test"].action_results)
+        self.assertNotIn(action_id, self.client.get(endpoint).json["test"]["action_results"])
         self.assertNotIn("ABCDE-FGHJK", self.client.get(endpoint + "&action_id=other").get_data(as_text=True))
         response = self.client.get(endpoint + "&action_id=" + action_id)
         self.assertTrue(response.cache_control.no_store)
@@ -124,6 +124,86 @@ class PluginTest(unittest.TestCase):
                 self.assertFalse(interactive(dict(request, items=[item]))["ok"])
         self.assertTrue(interactive(request)["ok"])
         self.assertFalse(interactive(request)["ok"])
+
+    def test_typed_inputs_pass_validated_values_to_the_action(self):
+        digest = self.plugin(events=["action"], buttons={"import": "Import", "filter": "Filter"},
+                             action_inputs={
+                                 "import": {"file": {"type": "file", "label": "File"},
+                                            "notes": {"type": "textarea", "label": "Notes"},
+                                            "enabled": {"type": "switch", "label": "Enabled"},
+                                            "count": {"type": "number", "label": "Count"}},
+                                 "filter": {"choice": {"type": "select", "label": "Choice",
+                                                       "options": {"all": {"en": "All"}, "none": "None"}},
+                                            "radio": {"type": "radio", "label": "Format",
+                                                      "options": {"json": "JSON"}},
+                                            "check": {"type": "checkbox", "label": "Check"}}},
+                             action_groups={"inputs": {"type": "tab", "label": "Inputs", "actions": ["import"]},
+                                            "view": {"type": "menu", "label": "View", "actions": ["filter"]}})
+        self.assertEqual(self.update(digest).status_code, 200)
+        details = self.info()
+        self.assertEqual(details["action_groups"], [
+            {"id": "inputs", "type": "tab", "label": "Inputs", "actions": ["import"]},
+            {"id": "view", "type": "menu", "label": "View", "actions": ["filter"]},
+        ])
+        self.assertEqual(details["buttons"][1]["inputs"][0]["options"],
+                         [{"value": "all", "label": "All"}, {"value": "none", "label": "None"}])
+        values = {"file": {"name": "sample.txt", "base64": "YWJj"}, "notes": "one\ntwo",
+                  "enabled": False, "count": 1.5}
+        with mock.patch.object(plugins, "_enqueue", return_value=True) as enqueue:
+            plugins.action("test", digest, "import", values)
+            self.assertEqual(enqueue.call_args.kwargs["values"], values)
+            plugins.action("test", digest, "filter", {"choice": "all", "radio": "json", "check": True})
+            self.assertEqual(enqueue.call_count, 2)
+            for invalid in (dict(values, count=True), dict(values, count=float("inf")), dict(values, enabled="false"),
+                            dict(values, notes="bad\0"), dict(values, file={"name": "bad.txt", "base64": "!!!!"}),
+                            dict(values, file={"name": "/bad.txt", "base64": ""}),
+                            dict(values, file={"name": "big.txt", "base64": "AAAA" * 21846})):
+                with self.subTest(field=next(key for key in invalid if invalid[key] != values[key])):
+                    with self.assertRaises(plugins.PluginError):
+                        plugins.action("test", digest, "import", invalid)
+            with self.assertRaises(plugins.PluginError):
+                plugins.action("test", digest, "filter", {"choice": "unknown", "radio": "json", "check": True})
+            self.assertEqual(enqueue.call_count, 2)
+
+    def test_dialog_file_and_confirmation_require_valid_targets(self):
+        digest = self.plugin(events=["action"], buttons={"open": "Open", "form": "Form"},
+                             dialog_actions=["apply", "cancel"],
+                             action_inputs={"form": {"value": "Value"}})
+        self.assertEqual(self.update(digest).status_code, 200)
+        plugin = plugins._active["test"]
+        invocation = plugins.Invocation(plugin, None, interactive=True)
+        file = {"type": "file", "file": {"name": "result.txt", "base64": "YWJj"}}
+        request = {"op": "dialog", "title": "Confirm", "items": [file], "confirm": {
+            "action": "apply", "label": {"en": "Apply"}, "cancel_action": "cancel",
+        }}
+        for invalid in (dict(request, items=[file, file]), dict(request, confirm={"action": "form"}),
+                        dict(request, confirm={"action": "unknown"})):
+            self.assertFalse(invocation(invalid)["ok"])
+        self.assertTrue(invocation(request)["ok"])
+        self.assertEqual(plugins._dialog_details(invocation.dialog, "en")["confirm"],
+                         {"action": "apply", "label": "Apply", "cancel_action": "cancel"})
+
+    def test_dialog_choice_dispatches_exactly_one_private_action(self):
+        digest = self.plugin(events=["action"], buttons={"open": "Open"}, dialog_actions=["apply", "discard"],
+                             operation={"op": "dialog", "title": "Confirm", "items": [{"type": "separator"}],
+                                        "confirm": {"action": "apply", "cancel_action": "discard"}})
+        self.assertEqual(self.update(digest).status_code, 200)
+        with self.assertRaises(plugins.PluginError):
+            plugins.action("test", digest, "apply")
+        for choice, name in (("confirm", "apply"), ("cancel", "discard")):
+            action_id = plugins.action("test", digest, "open")
+            self.wait_for(lambda: action_id in plugins._active["test"].action_results)
+            with self.assertRaises(plugins.PluginError):
+                plugins.dialog_response("test", digest, action_id, choice)
+            self.assertIn("dialog", plugins.status_details("en", action_id)["test"]["action_results"][action_id])
+            with mock.patch.object(plugins, "_enqueue", return_value=True) as enqueue:
+                response = self.client.post("/api/plugins/test/dialog-response", headers={"X-Mailer": "1"},
+                                            json={"approval": digest, "action_id": action_id, "choice": choice})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(enqueue.call_args.kwargs["id"], name)
+                with self.assertRaises(plugins.PluginError):
+                    plugins.dialog_response("test", digest, action_id, choice)
+                self.assertEqual(enqueue.call_count, 1)
 
     def test_enable_and_revoke_while_app_is_running(self):
         digest = self.plugin(permissions=[], events=["ready", "shutdown"])

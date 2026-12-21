@@ -574,6 +574,7 @@ dialog.confirm { width: min(480px, calc(100vw - 32px)); }
 #pluginDialogItems p { margin: 0; }
 #pluginDialogItems code { font-size: 1.2em; font-weight: 600; }
 #pluginDialogItems hr { width: 100%; margin: 0; border: 0; border-top: 1px solid var(--border); }
+.plugin-dialog-file { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* Pravidlo Nedůležitých / Notifikací: větší mezery mezi poli, pod polem jeho nápověda / volba */
 dialog.category-rule-dialog form { gap: 18px; }
 dialog.category-rule-dialog .dialog-actions { margin-top: 4px; }
@@ -700,6 +701,20 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 #pluginButtons[hidden] { display: none; }
 #pluginButtons form { flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding: 0; }
 .plugin-code-field { width: 17rem; max-width: 100%; }
+.plugin-code-field > :is(input, select, textarea) { box-sizing: border-box; width: 100%; }
+.plugin-code-field label.option input[role="switch"] {
+  appearance: none; width: 38px; height: 22px; border-radius: 12px; cursor: pointer;
+  background: radial-gradient(circle closest-side, white 96%, transparent) 3px center / 16px 16px no-repeat var(--muted);
+}
+.plugin-code-field label.option input[role="switch"]:checked { background-position: 19px center; background-color: var(--accent); }
+.plugin-action-tabs { width: 100%; }
+.plugin-action-panel { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin-top: 8px; }
+.plugin-action-panel[hidden] { display: none; }
+.plugin-action-menu { position: relative; }
+.plugin-action-menu summary { cursor: pointer; }
+.plugin-action-menu .menu { right: auto; left: 0; }
+#pluginButtons .plugin-action-menu form { padding: 4px; }
+#pluginButtons .plugin-action-menu .password-control button { width: auto; }
 .password-control { display: flex; align-items: center; gap: 4px; }
 .password-control input { flex: 1; min-width: 0; }
 .password-control button { flex: none; display: grid; place-items: center; padding: 6px; }
