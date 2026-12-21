@@ -77,6 +77,10 @@ V `events` uveďte jména požadovaných událostí. Hostitel předá jen pole d
 - `messages_stored` předá `account_id`, `folder`, `subject`, `sender`. `before_send` s právem čtení předá `subject`, `to`, `cc`, `bcc`, `account_email`.
 - `network_origin_changed` předá `origin` a `allowed`. Manifest může uvést pole `network_origins` s přesnými HTTPS originy bez cesty. Další origin si modul vyžádá operací `request_origin`.
 
+### Jednorázové vstupy akcí
+
+Volitelný objekt `action_inputs` určuje pole pro konkrétní tlačítko. Například `{"connect":{"code":{"cs":"Párovací kód","en":"Pairing code"}}}` přidá k tlačítku `connect` maskované pole. Každá akce může mít až čtyři povinné hodnoty, každou nejvýše 256 znaků. Aplikace po odeslání formulář vyčistí a zpřístupní hodnoty jen v `data.values` odpovídající události `action`. Hodnoty se nepřidávají k nastavení ani k odpovědi rozhraní. Čekající vstup po 60 sekundách vyprší. Modul zodpovídá za to, kam hodnoty odešle a zda je použije při dalších operacích.
+
 ## Operace
 
 - `status`, `notify`, `reject` přijímají `text`, `set_header` přijímá `name` ve tvaru `X-Name` a `value`. Synchronní `before_send` dovoluje pouze tyto čtyři operace. Hlavičky a odmítnutí jsou dostupné jen zde. Chyba běhu filtru s právem blokovat zastaví odeslání.
@@ -85,6 +89,8 @@ V `events` uveďte jména požadovaných událostí. Hostitel předá jen pole d
 - `https` přijímá `method` (GET, POST), `url`, volitelně `headers` a textové `body`. Přesměrování jsou zakázána. Výsledek obsahuje HTTP `status` a textové `body` do 512 KiB. Při `download:true` uloží úspěšnou odpověď do jediného dočasného binárního bufferu události a vrátí `size`, `sha256` a `status`. Pro odeslání části bufferu zadejte místo `body` bajtový `offset` a `size`.
 - `export` a `import` vyžadují pole `sections` a `key` se jménem hodnoty v klíčence obsahující 32 bajtů v hexadecimálním zápisu. Export přijme volitelný kurzor `since` pro stejné skupiny, nahradí buffer šifrovaným balíkem a vrátí `cursor`, `size` a `sha256`. Import sloučí povolené skupiny z bufferu a vrátí počty `applied`, `unchanged`, `skipped`. Smazání složky vyžaduje také `folder_rules` a `bayes`, smazání účtu také `snoozes`.
 - Skupiny jsou `accounts`, `settings`, `user_folders`, `folder_rules`, `category_rules`, `spam_rules`, `todos`, `resolved`, `marks`, `snoozes` a `bayes`. Přenos účtů vynechává hesla a OAuth tokeny.
+
+- `scrypt` potřebuje oprávnění `crypto.scrypt`. Přijímá textové hodnoty `password` a `salt` (alespoň osm bajtů). Odvodí 96 bajtů v hexadecimálním zápisu s parametry N=32768, r=8, p=1. Je dostupná jednou na událost na pozadí a aplikace požadavky zpracovává postupně.
 
 ## Limity
 

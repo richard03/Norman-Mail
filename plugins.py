@@ -37,7 +37,7 @@ MAX_PLUGIN_STATE = 1024 * 1024
 EVENTS = {
     "ready": (None, {}),
     "timer": ("timer", {}),
-    "action": (None, {"id": None}),
+    "action": (None, {"id": None, "values": None}),
     "plugin_settings_changed": ("plugin.settings", {}),
     "network_origin_changed": ("network.https", {"origin": None, "allowed": None}),
     "shutdown": (None, {}),
@@ -61,12 +61,13 @@ ACTIONS = {
 PERMISSIONS = frozenset(
     {scope for scope, _ in EVENTS.values() if scope}
     | {scope for _, fields in EVENTS.values() for scope in fields.values() if scope}
-    | set(ACTIONS.values()) | {"plugin.settings", "plugin.state", "network.https", "plugin.secrets"}
+    | set(ACTIONS.values()) | {"plugin.settings", "plugin.state", "network.https", "plugin.secrets", "crypto.scrypt"}
     | {f"user_data.{direction}.{section}" for direction in ("export", "import") for section in DATA_GROUPS}
 )
 
 _lock = threading.RLock()
 _import_lock = threading.Lock()
+_scrypt_lock = threading.Lock()
 _active = {}
 _started = False
 _closing = False
@@ -376,6 +377,7 @@ class Plugin:
         self.module = None
         self.events = frozenset()
         self.buttons = {}
+        self.action_inputs = {}
         self.condition = threading.Condition()
         self.queue = deque()
         self.stopped = False
@@ -450,6 +452,14 @@ class Plugin:
         for name, label in buttons.items():
             _require(ID_RE.fullmatch(name), "invalid button id")
             _local_text(label, "button")
+        inputs = m.get("action_inputs", {})
+        _require(isinstance(inputs, dict) and inputs.keys() <= buttons.keys(), "invalid action inputs")
+        for fields in inputs.values():
+            _require(isinstance(fields, dict) and 1 <= len(fields) <= 4, "invalid action fields")
+            for key, label in fields.items():
+                _require(ID_RE.fullmatch(key), "invalid action field id")
+                _local_text(label, "action field label")
+        self.action_inputs = inputs
         self.buttons = buttons
         self.events = frozenset(events)
         self.scopes, self.options, self.network_origins = scopes, options, frozenset(normalized_origins)
@@ -524,7 +534,7 @@ class Invocation:
         self.host._plugin()
         _require(time.monotonic() < self.deadline, "event timed out")
         self.calls[op] = self.calls.get(op, 0) + 1
-        limit = {"notify": 1, "set_header": 8, "export": 4, "import": 4, "save_state": 4,
+        limit = {"notify": 1, "scrypt": 1, "set_header": 8, "export": 4, "import": 4, "save_state": 4,
                  "set_secret": 8, "delete_secret": 8, "get_secret": 16}.get(op, 128)
         _require(self.calls[op] <= limit, "operation budget exceeded")
         try:
@@ -568,6 +578,16 @@ class Invocation:
             return self.host.set_secret(req["name"], req["value"])
         if op == "delete_secret":
             return self.host.delete_secret(req["name"])
+        if op == "scrypt":
+            self.host._plugin("crypto.scrypt")
+            password, salt = req["password"], req["salt"]
+            _text(password, "password")
+            _text(salt, "salt")
+            _require(len(salt.encode()) >= 8, "invalid salt")
+            with _scrypt_lock:
+                self.host._plugin("crypto.scrypt")
+                return hashlib.scrypt(password.encode(), salt=salt.encode(), n=32768, r=8, p=1,
+                                      maxmem=64 << 20, dklen=96).hex()
         if op == "random":
             return secrets.token_hex(32)
         if op == "request_origin":
@@ -624,6 +644,9 @@ def _decode(raw):
 def _invoke(plugin, event, data, message=None):
     if event not in plugin.events:
         return
+    if event == "action" and time.monotonic() > data.get("_expires", float("inf")):
+        plugin.error = "Plugin action expired. Submit it again."
+        return
     scope, fields = EVENTS[event]
     if scope and scope not in plugin.scopes:
         return
@@ -665,7 +688,11 @@ def _worker(plugin):
                 event, data = "timer", {}
             else:
                 event, data = plugin.queue.popleft()
-        _invoke(plugin, event, data)
+        try:
+            _invoke(plugin, event, data)
+        finally:
+            if event == "action":
+                data.clear()
 
 
 def _enqueue(plugin, event, **data):
@@ -818,7 +845,10 @@ def info(lang=None):
                 "author": _localize(m.get("author"), lang), "description": _localize(m.get("description"), lang),
                 "homepage": homepage if isinstance(homepage, str) and homepage.startswith(("https://", "http://")) else "",
                 "enabled": enabled and bool(p and p.digest), "running": live is not None, "state": status,
-                "buttons": [{"id": name, "label": _localize(label, lang)} for name, label in live.buttons.items()]
+                "buttons": [{"id": name, "label": _localize(label, lang),
+                             "inputs": [{"id": key, "label": _localize(text, lang)}
+                                        for key, text in live.action_inputs.get(name, {}).items()]}
+                            for name, label in live.buttons.items()]
                            if live and p and live.digest == p.digest else [],
                 "error": (p.error if p else None) or (live.error if live else None), "status": live.status if live else None,
                 "permissions": sorted(p.scopes) if p else [], "approval": p.digest if p else None,
@@ -847,12 +877,18 @@ def status_details():
                 for pid, plugin in _active.items()}
 
 
-def action(plugin_id, approval, name):
+def action(plugin_id, approval, name, values=None):
     with _lock:
         plugin = _active.get(plugin_id)
         _require(plugin and plugin.digest == approval and isinstance(name, str) and name in plugin.buttons,
                  "action unavailable")
-        _enqueue(plugin, "action", id=name)
+        fields = plugin.action_inputs.get(name, {})
+        values = {} if values is None else values
+        _require(isinstance(values, dict) and values.keys() == fields.keys(), "invalid action input")
+        for value in values.values():
+            _text(value, "action input")
+        _require(not _closing and len(plugin.queue) < 128, "action unavailable")
+        _enqueue(plugin, "action", id=name, values=dict(values), _expires=time.monotonic() + 60)
 
 
 def _approved_origins(plugin, state):

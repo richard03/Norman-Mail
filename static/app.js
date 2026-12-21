@@ -3711,16 +3711,35 @@ function renderPlugin(p) {
     button.type = 'button';
     button.className = 'btn';
     button.textContent = action.label;
-    button.addEventListener('click', async () => {
+    const form = document.createElement('form');
+    form.autocomplete = 'off';
+    for (const field of action.inputs || []) {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'password';
+      input.name = field.id;
+      input.autocomplete = 'off';
+      input.maxLength = 256;
+      input.required = true;
+      label.append(field.label, input);
+      form.append(label);
+    }
+    button.type = 'submit';
+    form.append(button);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (button.disabled) return;
+      const values = Object.fromEntries(new FormData(form));
+      form.reset();
       button.disabled = true;
       try {
         await api('/api/plugins/' + enc(p.id) + '/action', {
-          method: 'POST', body: { approval: p.approval, id: action.id },
+          method: 'POST', body: { approval: p.approval, id: action.id, values },
         });
       } catch (err) { toast(err.message, true); }
       finally { button.disabled = false; }
     });
-    return button;
+    return form;
   }));
   renderPluginSettings(p);
   renderPluginNetwork(p);

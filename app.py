@@ -1580,7 +1580,7 @@ def plugin_action(plugin_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         abort(400)
-    _plugin_call(plugins.action, plugin_id, data.get("approval"), data.get("id"))
+    _plugin_call(plugins.action, plugin_id, data.get("approval"), data.get("id"), data.get("values"))
     return jsonify(ok=True)
 
 
