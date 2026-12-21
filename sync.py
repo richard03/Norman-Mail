@@ -773,16 +773,19 @@ class SyncManager:
     def process_snoozes(self):
         for s in self.db.due_snoozes():
             acc = self.store.get(s["account_id"])
-            if acc is None:
-                self.db.remove_snooze(s["account_id"], s["folder"], s["uid"])
-                continue
             try:
+                if acc is None:
+                    raise mail.SnoozedMessageUnavailable()
                 with self.pool.get(acc) as M:
                     uid = mail.mark_unseen_by_id(M, s["folder"], s["uid"], s["message_id"])
+                if uid is None:
+                    raise mail.SnoozedMessageUnavailable()
+            except mail.SnoozedMessageUnavailable:
+                self.db.remove_snooze(s["account_id"], s["folder"], s["uid"])
+                continue
             except Exception as e:  # síť apod. – zkusíme v dalším cyklu
                 self._error(acc, e)
                 continue
             self.db.remove_snooze(s["account_id"], s["folder"], s["uid"])
-            if uid is not None:
-                self.db.set_flag(s["account_id"], s["folder"], uid, "seen", False)
+            self.db.set_flag(s["account_id"], s["folder"], uid, "seen", False)
             self.db.bump()

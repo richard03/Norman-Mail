@@ -2072,10 +2072,7 @@ def send():
 
     msg = mail.build_message(acc, to, cc, str(data.get("subject") or ""), str(data.get("body") or ""),
                              data.get("in_reply_to") or None, data.get("references") or None, attachments)
-    try:
-        msg = plugins.apply_filter("before_send", msg, account_email=acc.get("email"), **recipient_groups)
-    except plugins.Rejected as e:
-        raise mail.MailError(str(e))
+    msg = plugins.apply_filter("before_send", msg, account_email=acc.get("email"), **recipient_groups)
     job = lambda: _deliver(acc, msg, recipients, (to, cc, bcc))
     delay = min(max(float(data.get("delay") or 0), 0), 30)
     if not delay:

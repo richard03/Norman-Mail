@@ -1032,10 +1032,18 @@ def fetch_flags(M, uidset) -> dict:
     return out
 
 
+class SnoozedMessageUnavailable(Exception):
+    """Odloženou zprávu už nelze zobrazit."""
+
+
 def mark_unseen_by_id(M, folder, uid, message_id):
     """Označí zprávu jako nepřečtenou (probuzení odložené zprávy). Pokud se UID mezitím změnilo,
     dohledá zprávu podle Message-ID. Vrací aktuální UID, nebo None, pokud zpráva ve složce už není."""
-    _select(M, folder, readonly=False)
+    typ, _ = M.select(q(folder), readonly=False)
+    if typ == "NO" and all(f["name"] != folder for f in list_folders(M, with_counts=False)):
+        raise SnoozedMessageUnavailable()
+    if typ != "OK":
+        raise MailError(tr("err.folderOpen", folder=decode_utf7(folder)))
     recs = fetch_header_records(M, [uid])
     if not recs or (message_id and recs[0]["message_id"] != message_id):
         uid = None

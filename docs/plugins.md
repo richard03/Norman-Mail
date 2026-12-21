@@ -1,4 +1,4 @@
-# Pluginy WebAssembly · API 3
+# Pluginy WebAssembly · API 4
 
 Norman Mail používá Wasmtime na Windows i macOS. Plugin tvoří `plugin.json` a binární `plugin.wasm` ve složce pojmenované podle `id`. Oba soubory podléhají společnému souhlasu. Změna kteréhokoli souboru vyžaduje nové schválení. Do té doby může běžet naposledy schválená kopie v paměti. Python a pravidla API 2 se zobrazí jako starší formát.
 
@@ -16,8 +16,7 @@ Ve složce `hello` vytvořte `plugin.json`.
 ```json
 {
   "id": "hello", "name": "Hello", "version": "1.0",
-  "format": "normanmail-wasm", "api": 3,
-  "permissions": ["ui.status"],
+  "format": "normanmail-wasm", "api": 4,
   "events": ["ready", "action"],
   "buttons": {"hello": {"cs": "Pozdravit", "en": "Say hello"}}
 }
@@ -48,29 +47,29 @@ python -c "from pathlib import Path; import wasmtime; Path('plugin.wasm').write_
 
 Použijte binární core Wasm32 bez importů včetně WASI. Pro každou událost vznikne nová instance. Hostitel zavolá `nm_alloc(len: i32) -> i32` a na vrácenou adresu v exportované `memory` zapíše `len` bajtů JSON v UTF-8. Volání `nm_step(ptr: i32, len: i32) -> i64` vrátí nulu pro konec, jinak adresu výstupního JSON v horních 32 bitech a délku v dolních 32 bitech. Modul spravuje oba buffery a smí je při dalším volání znovu použít.
 
-První vstup má tvar `{"event":"ready","data":{},"settings":{}}`. Výstup je jedna žádost, například `{"op":"status","text":"OK"}`. Další vstup má tvar `{"ok":true,"result":null}` nebo `{"ok":false,"error":"denied_or_invalid"}` či `operation_failed`. Stejný cyklus se opakuje až do návratu nuly. Odmítnutí odeslání událost ihned ukončí.
+První vstup má tvar `{"event":"ready","data":{},"settings":{}}`. Výstup je jedna žádost, například `{"op":"status","text":"OK"}`. Další vstup má tvar `{"ok":true,"result":null}` nebo `{"ok":false,"error":"denied_or_invalid"}` či `operation_failed`. Stejný cyklus se opakuje až do návratu nuly.
 
 ## Oprávnění
 
-| Oprávnění | Zpřístupní |
+| Oprávnění manifestu | Rozsah |
 |---|---|
-| `accounts.changes` | `accounts_changed`: typ změny účtu (`created`, `updated`, `deleted`) a ID účtu. |
-| `settings.changes` | `settings_changed`: název právě změněného nastavení aplikace. Hodnota se nepředává. |
-| `app.activity` | `api_call`: HTTP metoda, šablona trasy a stavový kód úspěšné změny přes rozhraní. Šablona neobsahuje skutečná ID ani parametry požadavku. |
-| `sync.activity` | `sync_cycle`: oznámení o skončené synchronizaci pošty a příznak úplného cyklu. |
-| `user_data.changes` | `user_data_changed`: signál, že se změnila synchronizovatelná uživatelská data. |
-| `mail.metadata` | `messages_stored`: pro každou nově uloženou zprávu předmět, první adresa odesílatele, název složky a ID účtu. |
-| `mail.outgoing.read` | `before_send`: předmět, e-mail účtu a adresáti včetně skryté kopie. |
-| `mail.outgoing.headers` | `set_header` v `before_send`. Přidá vlastní hlavičku s předponou `X-NormanMail-<id>.`. |
-| `mail.outgoing.block` | `reject` v `before_send`. Zastaví odeslání a zobrazí uživateli důvod. |
-| `ui.status` | `status`: zobrazí stav v detailu pluginu. |
-| `ui.notifications` | `notify`: zobrazí oznámení v aplikaci. |
-| `plugin.settings` | Deklaruje vlastní textová pole a předá jejich hodnoty modulu. Nastavení jiných pluginů zůstává oddělené. |
-| `plugin.state` | Aplikace čte a zapisuje omezený JSON stav ve vlastním prostoru pluginu. |
-| `user_data.export.<skupina>` / `user_data.import.<skupina>` | Aplikace může vytvořit nebo sloučit zašifrovaný balík jen pro výslovně schválené skupiny. |
-| `network.https` | Aplikace může posílat omezené HTTPS požadavky na přesné originy schválené uživatelem. Přesměrování se odmítají. |
-| `plugin.secrets` | Aplikace ukládá tajné hodnoty do odděleného prostoru pluginu v systémové klíčence. |
-| `timer` | Pravidelná událost podle `interval_seconds` (30 až 86400 sekund). |
+| `ui.notifications` | Zobrazovat oznámení |
+| `server.sync` | Synchronizovat se schválenými servery |
+| `timer` | Pravidelně spouštět na pozadí |
+| `accounts.export` | Exportovat nastavení účtů (bez přihlašovacích údajů) |
+| `accounts.modify` | Měnit a mazat údaje účtů |
+| `rules.export` | Exportovat složky a pravidla filtrování |
+| `rules.modify` | Měnit a mazat složky a pravidla filtrování |
+| `messages.export` | Exportovat metadata zpráv |
+| `messages.modify` | Měnit a mazat metadata zpráv |
+| `messages.access` | Číst metadata zpráv |
+| `settings.export` | Exportovat nastavení |
+| `settings.modify` | Měnit a mazat nastavení |
+| `plugin.secrets` | Číst, ukládat a mazat vlastní přihlašovací údaje pluginu v systémové klíčence |
+
+Skupina `rules` zahrnuje složky, jejich pravidla, pravidla kategorií a spamu i naučený filtr. Export a import skupiny `messages` pracují s příznaky, odloženími, úkoly a vyřešenými tagy. `messages.modify` dovoluje také přidat vlastní hlavičku odchozí zprávy. `messages.access` zpřístupňuje metadata příchozích zpráv a odchozí předmět, účet a adresáty včetně skryté kopie.
+
+Vlastní nastavení, stav a stavový text jsou dostupné automaticky. V `events` lze bez zvláštního oprávnění odebírat `accounts_changed`, `settings_changed`, `plugin_settings_changed`, `api_call`, `sync_cycle` a `user_data_changed`.
 
 ## Události a nastavení
 
@@ -88,14 +87,14 @@ Volitelný objekt `action_inputs` určuje pole pro konkrétní tlačítko. Např
 
 ## Operace
 
-- `status`, `notify`, `reject` přijímají `text`, `set_header` přijímá `name` ve tvaru `X-Name` a `value`. Synchronní `before_send` dovoluje pouze tyto čtyři operace. Hlavičky a odmítnutí jsou dostupné jen zde. Chyba běhu filtru s právem blokovat zastaví odeslání.
+- V `before_send` jsou dostupné `status`, `notify` a `set_header`. První dvě operace přijímají `text`. Hlavička vyžaduje `name` ve tvaru `X-Name` a `value`.
 - `load_state` vrátí objekt, `save_state` uloží objekt `value` atomicky (1 MiB). `set_secret` ukládá řetězec `value` pod `name`, `get_secret` ho vrací a `delete_secret` jej odstraní. Klíčenka je oddělená podle ID pluginu. Modul s právem `plugin.secrets` může číst vlastní tajné údaje. `random` vrací 32 náhodných bajtů v hexadecimálním zápisu.
 - `request_origin` přijme `url` a vrátí true pro už schválený origin, jinak požádá uživatele o schválení v detailu pluginu. Povolení platí pro celé schéma, hostitele a port.
 - `https` přijímá `method` (GET, POST), `url`, volitelně `headers` a textové `body`. Přesměrování jsou zakázána. Výsledek obsahuje HTTP `status` a textové `body` do 512 KiB. Při `download:true` uloží úspěšnou odpověď do jediného dočasného binárního bufferu události a vrátí `size`, `sha256` a `status`. Pro odeslání části bufferu zadejte místo `body` bajtový `offset` a `size`.
-- `export` a `import` vyžadují pole `sections` a `key` se jménem hodnoty v klíčence obsahující 32 bajtů v hexadecimálním zápisu. Export přijme volitelný kurzor `since` pro stejné skupiny, nahradí buffer šifrovaným balíkem a vrátí `cursor`, `size` a `sha256`. Import sloučí povolené skupiny z bufferu a vrátí počty `applied`, `unchanged`, `skipped`. Smazání složky vyžaduje také `folder_rules` a `bayes`, smazání účtu také `snoozes`.
+- `export` a `import` vyžadují pole `sections` a `key` se jménem hodnoty v klíčence obsahující 32 bajtů v hexadecimálním zápisu. Export přijme volitelný kurzor `since` pro stejné skupiny, nahradí buffer šifrovaným balíkem a vrátí `cursor`, `size` a `sha256`. Import sloučí povolené skupiny z bufferu a vrátí počty `applied`, `unchanged`, `skipped`. Smazání složky vyžaduje také `folder_rules` a `bayes`.
 - Skupiny jsou `accounts`, `settings`, `user_folders`, `folder_rules`, `category_rules`, `spam_rules`, `todos`, `resolved`, `marks`, `snoozes` a `bayes`. Přenos účtů vynechává hesla a OAuth tokeny.
 
-- `scrypt` potřebuje oprávnění `crypto.scrypt`. Přijímá textové hodnoty `password` a `salt` (alespoň osm bajtů). Odvodí 96 bajtů v hexadecimálním zápisu s parametry N=32768, r=8, p=1. Je dostupná jednou na událost na pozadí a aplikace požadavky zpracovává postupně.
+- `scrypt` potřebuje oprávnění `server.sync`. Přijímá textové hodnoty `password` a `salt` (alespoň osm bajtů). Odvodí 96 bajtů v hexadecimálním zápisu s parametry N=32768, r=8, p=1. Je dostupná jednou na událost na pozadí a aplikace požadavky zpracovává postupně.
 
 ## Limity
 

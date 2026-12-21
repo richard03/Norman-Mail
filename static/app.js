@@ -3591,7 +3591,7 @@ function renderPluginSettings(p) {
 
 function renderPluginNetwork(p) {
   const section = $('#pluginNetwork');
-  const allowed = p.permissions.includes('network.https');
+  const allowed = p.permissions.includes('server.sync');
   section.hidden = !allowed;
   if (!allowed) return;
   const list = $('#pluginNetworkOrigins');
@@ -3617,10 +3617,7 @@ function renderPluginNetwork(p) {
 function renderPluginPermissions(selector, scopes) {
   $(selector).replaceChildren(...scopes.map(scope => {
     const item = document.createElement('li');
-    const dataScope = scope.match(/^user_data\.(export|import)\.([a-z_]+)$/);
-    item.textContent = dataScope
-      ? t(`plugins.permission.user_data.${dataScope[1]}`, { group: t(`plugins.dataGroup.${dataScope[2]}`) })
-      : t(`plugins.permission.${scope}`);
+    item.textContent = t(`plugins.permission.${scope}`);
     return item;
   }));
 }

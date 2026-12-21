@@ -429,10 +429,11 @@ class AccountSyncTest(unittest.TestCase):
         b.pull(a)
         a.store.delete("a1")
         a.db.delete_account("a1")
-        b.pull(a)
+        path, _ = a.export()
+        b.db.usersync.import_(path, SYNC_KEY, b.api, sections=["accounts"])
         self.assertEqual(b.store.accounts, [])
         self.assertEqual(b.deleted, ["b1"])
-        self.assertEqual(b.rows("SELECT COUNT(*) FROM snoozes"), [(0,)])
+        self.assertEqual(b.rows("SELECT account_id FROM snoozes"), [("b1",)])
 
     def test_changed_login_moves_folders_and_snoozes_to_new_account(self):
         # jiné přihlašovací jméno = jiný odkaz účtu: druhý počítač starý účet smaže a založí nový; složky aplikace
@@ -452,7 +453,7 @@ class AccountSyncTest(unittest.TestCase):
         self.assertEqual(acc["username"], "eva")
         self.assertEqual(b.rows("SELECT name, account_id FROM user_folders ORDER BY name"),
                          [("Faktury", acc["id"]), ("Ostatní", None)])
-        self.assertEqual(b.rows("SELECT account_id, uid FROM snoozes"), [(acc["id"], 7)])
+        self.assertCountEqual(b.rows("SELECT account_id, uid FROM snoozes"), [("b1", 7), (acc["id"], 7)])
 
     def test_oauth_account_always_uses_gmail_servers(self):
         import google_oauth

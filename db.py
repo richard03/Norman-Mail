@@ -670,7 +670,7 @@ class Database:
 
     def delete_account(self, acc_id):
         def run(c):
-            for table in ("folders", "messages", "bodies", "snoozes", "my_addresses"):
+            for table in ("folders", "messages", "bodies", "my_addresses"):
                 c.execute(f"DELETE FROM {table} WHERE account_id=?", (acc_id,))
         self._tx(run)
         self.bump()
