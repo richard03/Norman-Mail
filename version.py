@@ -1,3 +1,3 @@
 """Verze aplikace (vlastnosti exe, automatické aktualizace: před vydáním zvýšit, viz tools/release.py)."""
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"

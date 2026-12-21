@@ -3677,7 +3677,7 @@ function renderPlugin(p) {
   $('#pluginDescription').textContent = p.description || '—';
   const state = $('#pluginState');
   state.hidden = p.state === 'loaded' || p.state === 'disabled';
-  state.textContent = state.hidden ? '' : t('plugins.state.' + p.state);
+  state.textContent = state.hidden ? '' : t(`plugins.state.${p.state}`);
   state.className = 'note' + (PLUGIN_DOT[p.state] === 'bad' ? ' bad' : '');
   renderPluginError(p.error);
   renderPluginStatus(p.status);
@@ -3696,7 +3696,7 @@ function confirmPluginPermissions(permissions, origins, ok) {
   return confirmDialog({
     title: t('plugins.permissions'),
     lines: [
-      ...permissions.map(scope => t('plugins.permission.' + scope)),
+      ...permissions.map(scope => t(`plugins.permission.${scope}`)),
       ...origins.map(origin => t('plugins.allowOrigin', { origin })),
     ],
     ok,
