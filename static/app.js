@@ -3386,7 +3386,6 @@ function showSettingsSection(section, group = settingsGroupOf(section)) {
   if (section === 'app') renderAppInfo();
   closePluginPage();
   if (group === 'plugins') {
-    $('#pluginConfirm').hidden = true;
     $('#pluginEnabled').disabled = true;
     $('#pluginReenable').hidden = true;
     renderPlugins();
@@ -3559,16 +3558,18 @@ $('#appShortcuts').addEventListener('click', async e => {
 // ------------------------------------------------------------------ Nastavení → Pluginy (plugins.py, docs/plugins.md)
 
 let pluginsInfo = null, settingsPlugin = null, pluginTimer = null, pluginRequest = 0;
-let pluginUpdating = false, pluginApproval = null, pluginSettingsKey = null;
+let pluginUpdating = false, pluginSettingsKey = null;
 const PLUGIN_DOT = { loaded: 'ok', changed: 'wait', invalid: 'bad', incompatible: 'bad', legacy: 'bad' };
 const pluginById = id => pluginsInfo?.plugins.find(p => p.id === id);
 
 function closePluginPage() {
   pluginRequest++;
   clearTimeout(pluginTimer);
-  pluginApproval = null;
   pluginSettingsKey = null;
   $('#pluginSettingsFields').replaceChildren();
+  $('#pluginActionMessage').textContent = '';
+  $('#pluginButtons').replaceChildren();
+  $('#pluginButtons').hidden = true;
 }
 
 function renderPluginSettings(p) {
@@ -3635,7 +3636,17 @@ async function pollPluginStatus(request, id) {
     const live = Object.prototype.hasOwnProperty.call(statuses, id) ? statuses[id] : null;
     renderPluginStatus(live?.error || live?.status);
     const plugin = pluginById(id);
-    const pending = live?.approval === plugin?.approval ? live?.pending_network_origins || [] : [];
+    const current = live?.approval === plugin?.approval ? live : null;
+    const pending = current?.pending_network_origins || [];
+    if (plugin && !pluginUpdating) {
+      const buttons = current?.buttons || [];
+      const message = current?.action_message || '';
+      if (message !== plugin.action_message || JSON.stringify(buttons) !== JSON.stringify(plugin.buttons)) {
+        plugin.buttons = buttons;
+        plugin.action_message = message;
+        renderPluginActions(plugin);
+      }
+    }
     if (plugin && !pluginUpdating && JSON.stringify(pending) !== JSON.stringify(plugin.pending_network_origins)) {
       plugin.pending_network_origins = pending;
       renderPluginNetwork(plugin);
@@ -3697,15 +3708,18 @@ function renderPlugin(p) {
   toggle.disabled = (!p.approval && !p.running) || pluginUpdating;
   $('#pluginReenable').hidden = p.state !== 'changed';
   $('#pluginReenable').disabled = pluginUpdating;
-  if (pluginApproval && (pluginApproval.id !== p.id || pluginApproval.digest !== p.approval)) {
-    pluginApproval = null;
-    $('#pluginConfirm').hidden = true;
-  }
+  renderPluginActions(p);
+  renderPluginSettings(p);
+  renderPluginNetwork(p);
+}
+
+function renderPluginActions(p) {
+  $('#pluginActionMessage').textContent = p.action_message || '';
   const buttons = $('#pluginButtons');
   buttons.hidden = !p.buttons.length;
   buttons.replaceChildren(...p.buttons.map(action => {
     const button = document.createElement('button');
-    button.type = 'button';
+    button.type = 'submit';
     button.className = 'btn';
     button.textContent = action.label;
     const form = document.createElement('form');
@@ -3721,7 +3735,6 @@ function renderPlugin(p) {
       label.append(field.label, input);
       form.append(label);
     }
-    button.type = 'submit';
     form.append(button);
     form.addEventListener('submit', async event => {
       event.preventDefault();
@@ -3738,16 +3751,11 @@ function renderPlugin(p) {
     });
     return form;
   }));
-  renderPluginSettings(p);
-  renderPluginNetwork(p);
-
 }
 
 async function setPluginEnabled(id, enabled, approval) {
   if (pluginUpdating || !id) return;
   pluginUpdating = true;
-  pluginApproval = null;
-  $('#pluginConfirm').hidden = true;
   $('#pluginEnabled').disabled = true;
   $('#pluginReenable').disabled = true;
   try {
@@ -3759,25 +3767,14 @@ async function setPluginEnabled(id, enabled, approval) {
   }
 }
 
-function confirmPluginEnable() {
-  const p = pluginById(settingsPlugin);
-  if (!p?.approval || pluginUpdating) return;
-  pluginApproval = { id: p.id, digest: p.approval };
-  $('#pluginConfirmText').textContent = t('plugins.confirmEnable', { name: p.name });
-  $('#pluginConfirm').hidden = false;
-}
 $('#pluginEnabled').addEventListener('click', () => {
   const p = pluginById(settingsPlugin);
   if (p?.enabled || p?.running) return setPluginEnabled(p.id, false);
-  confirmPluginEnable();
+  if (p?.approval) return setPluginEnabled(p.id, true, p.approval);
 });
-$('#pluginReenable').addEventListener('click', confirmPluginEnable);
-$('#pluginConfirmYes').addEventListener('click', () => {
-  if (pluginApproval) setPluginEnabled(pluginApproval.id, true, pluginApproval.digest);
-});
-$('#pluginConfirmNo').addEventListener('click', () => {
-  pluginApproval = null;
-  $('#pluginConfirm').hidden = true;
+$('#pluginReenable').addEventListener('click', () => {
+  const p = pluginById(settingsPlugin);
+  if (p?.state === 'changed' && p.approval) return setPluginEnabled(p.id, true, p.approval);
 });
 $('#pluginSettingsForm').addEventListener('submit', async e => {
   e.preventDefault();

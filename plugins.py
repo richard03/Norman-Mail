@@ -270,7 +270,7 @@ class HostCapabilities:
 
     def save_state(self, value):
         """Atomically stores bounded JSON state in this plugin's private host-managed directory."""
-        self._plugin()
+        plugin = self._plugin()
         _require(isinstance(value, dict), "plugin state must be a JSON object")
         try:
             raw = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -287,7 +287,10 @@ class HostCapabilities:
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(raw)
-            os.replace(temp, path)
+            with _lock:
+                self._plugin()
+                os.replace(temp, path)
+                plugin.update_action_visibility(value)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -376,6 +379,8 @@ class Plugin:
         self.events = frozenset()
         self.buttons = {}
         self.action_inputs = {}
+        self.action_visibility = None
+        self.action_state_set = False
         self.condition = threading.Condition()
         self.queue = deque()
         self.stopped = False
@@ -456,6 +461,21 @@ class Plugin:
             for key, label in fields.items():
                 _require(ID_RE.fullmatch(key), "invalid action field id")
                 _local_text(label, "action field label")
+        visibility = m.get("action_visibility")
+        if "action_visibility" in m:
+            _require(isinstance(visibility, dict) and {"state_key", "when_empty", "when_set"} <= visibility.keys()
+                     and visibility.keys() <= {"state_key", "when_empty", "when_set", "when_set_message"},
+                     "invalid action_visibility")
+            key = visibility["state_key"]
+            _require(isinstance(key, str) and ID_RE.fullmatch(key), "invalid action visibility state key")
+            for name in ("when_empty", "when_set"):
+                actions = visibility[name]
+                _require(isinstance(actions, list) and len(actions) <= len(buttons)
+                         and all(isinstance(action, str) and action in buttons for action in actions)
+                         and len(set(actions)) == len(actions), "invalid visible actions")
+            if "when_set_message" in visibility:
+                _local_text(visibility["when_set_message"], "action message")
+        self.action_visibility = visibility
         self.action_inputs = inputs
         self.buttons = buttons
         self.events = frozenset(events)
@@ -467,6 +487,26 @@ class Plugin:
         _require(len(binary) <= wasm_runtime.MAX_MODULE and binary.startswith(b"\0asm"), "invalid plugin.wasm")
         self.binary = binary
         self.digest = hashlib.sha256(hashlib.sha256(raw).digest() + hashlib.sha256(binary).digest()).hexdigest()
+
+    def update_action_visibility(self, state):
+        if self.action_visibility:
+            value = state.get(self.action_visibility["state_key"])
+            self.action_state_set = isinstance(value, str) and bool(value)
+
+    def visible_actions(self):
+        if not self.action_visibility:
+            return self.buttons
+        return self.action_visibility["when_set" if self.action_state_set else "when_empty"]
+
+    def action_details(self, lang):
+        return {
+            "buttons": [{"id": name, "label": _localize(self.buttons[name], lang),
+                         "inputs": [{"id": key, "label": _localize(label, lang)}
+                                    for key, label in self.action_inputs.get(name, {}).items()]}
+                        for name in self.visible_actions()],
+            "action_message": _localize(self.action_visibility.get("when_set_message"), lang)
+                              if self.action_state_set else "",
+        }
 
     def compile(self):
         try:
@@ -737,6 +777,11 @@ def _activate(plugin, state):
     if plugin.id in _active:
         _stop(_active[plugin.id])
     _active[plugin.id] = plugin
+    if plugin.action_visibility:
+        try:
+            plugin.update_action_visibility(HostCapabilities(plugin).load_state())
+        except PluginError:
+            pass  # The plugin can report the state error when handling its next event.
     _enqueue(plugin, "ready")
     plugin.worker = threading.Thread(target=_worker, args=(plugin,), daemon=True, name="wasm-" + plugin.id)
     plugin.worker.start()
@@ -833,11 +878,8 @@ def info(lang=None):
                 "author": _localize(m.get("author"), lang), "description": _localize(m.get("description"), lang),
                 "homepage": homepage if isinstance(homepage, str) and homepage.startswith(("https://", "http://")) else "",
                 "enabled": enabled and bool(p and p.digest), "running": live is not None, "state": status,
-                "buttons": [{"id": name, "label": _localize(label, lang),
-                             "inputs": [{"id": key, "label": _localize(text, lang)}
-                                        for key, text in live.action_inputs.get(name, {}).items()]}
-                            for name, label in live.buttons.items()]
-                           if live and p and live.digest == p.digest else [],
+                **(live.action_details(lang) if live and p and live.digest == p.digest
+                   else {"buttons": [], "action_message": ""}),
                 "error": (p.error if p else None) or (live.error if live else None), "status": live.status if live else None,
                 "permissions": sorted(p.scopes) if p else [], "approval": p.digest if p else None,
                 "pending_network_origins": sorted(live.pending_origins) if p and live and p.digest == live.digest else [],
@@ -858,17 +900,18 @@ def statuses():
         return {pid: plugin.status for pid, plugin in _active.items() if plugin.status}
 
 
-def status_details():
+def status_details(lang=None):
     with _lock:
         return {pid: {"status": plugin.status, "error": plugin.error, "approval": plugin.digest,
-                      "pending_network_origins": sorted(plugin.pending_origins)}
+                      "pending_network_origins": sorted(plugin.pending_origins),
+                      **plugin.action_details(lang)}
                 for pid, plugin in _active.items()}
 
 
 def action(plugin_id, approval, name, values=None):
     with _lock:
         plugin = _active.get(plugin_id)
-        _require(plugin and plugin.digest == approval and isinstance(name, str) and name in plugin.buttons,
+        _require(plugin and plugin.digest == approval and isinstance(name, str) and name in plugin.visible_actions(),
                  "action unavailable")
         fields = plugin.action_inputs.get(name, {})
         values = {} if values is None else values

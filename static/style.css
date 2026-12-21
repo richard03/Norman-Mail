@@ -677,9 +677,6 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 .settings-list .plugin-dot.wait { background: #d97706; }
 .plugin-description { white-space: pre-line; }
 .plugin-error { overflow-wrap: anywhere; }
-.plugin-confirm { margin: 8px 0 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.plugin-confirm .note { flex-basis: 100%; margin: 0; }
-.plugin-confirm[hidden] { display: none; }
 .settings-list button[data-section="plugin"] { flex: none; }
 .settings-list button[data-section="plugin"] .label { white-space: normal; overflow-wrap: anywhere; }
 [data-panel="plugin"] { overflow-wrap: anywhere; }
@@ -694,6 +691,11 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 #pluginEnabled[aria-checked="true"]::before { background: var(--accent); }
 #pluginEnabled[aria-checked="true"]::after { transform: translateX(16px); }
 #pluginEnabled:disabled { opacity: .55; cursor: default; }
+#pluginActionMessage:not(:empty) { margin-bottom: 8px; }
+#pluginButtons { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+#pluginButtons[hidden] { display: none; }
+#pluginButtons form { flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding: 0; }
+#pluginButtons label { width: 17rem; max-width: 100%; }
 #pluginSettingsForm { margin-top: 16px; }
 #pluginSettingsFields { display: grid; gap: 8px; margin-bottom: 8px; }
 #pluginSettingsFields label { display: grid; gap: 4px; }

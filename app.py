@@ -1553,7 +1553,7 @@ def plugins_list():
 @app.get("/api/plugins/status")
 def plugins_status():
     if request.args.get("details") == "1":
-        return jsonify(plugins.status_details())
+        return jsonify(plugins.status_details(i18n.current()))
     return jsonify(plugins.statuses())
 
 

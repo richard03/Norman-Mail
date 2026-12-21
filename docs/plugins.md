@@ -85,6 +85,10 @@ V `events` uveďte jména požadovaných událostí. Hostitel předá jen pole d
 
 Volitelný objekt `action_inputs` určuje pole pro konkrétní tlačítko. Například `{"connect":{"code":{"cs":"Párovací kód","en":"Pairing code"}}}` přidá k tlačítku `connect` maskované pole. Každá akce může mít až čtyři povinné hodnoty, každou nejvýše 256 znaků. Aplikace po odeslání formulář vyčistí a zpřístupní hodnoty jen v `data.values` odpovídající události `action`. Hodnoty se nepřidávají k nastavení ani k odpovědi rozhraní. Čekající vstup po 60 sekundách vyprší. Modul zodpovídá za to, kam hodnoty odešle a zda je použije při dalších operacích.
 
+### Viditelnost akcí
+
+Volitelný objekt `action_visibility` přepíná akce podle uloženého stavu pluginu. Obsahuje `state_key` (klíč v objektu stavu) a seznamy ID tlačítek `when_empty` a `when_set`. Druhý seznam platí, když daný klíč obsahuje neprázdný řetězec. Volitelný `when_set_message` zobrazuje v tomto stavu text nebo lokalizované potvrzení nad tlačítky. Aplikace načte stav při aktivaci a změní nabídku až po úspěšném `save_state`. Skryté akce nelze odeslat.
+
 ## Operace
 
 - V `before_send` jsou dostupné `status`, `notify` a `set_header`. První dvě operace přijímají `text`. Hlavička vyžaduje `name` ve tvaru `X-Name` a `value`.

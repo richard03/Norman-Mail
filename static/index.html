@@ -564,13 +564,11 @@
           <p id="pluginPermissionsEmpty" class="note" data-i18n="plugins.permissionsEmpty"></p>
         </div>
         <button type="button" id="pluginEnabled" role="switch" aria-checked="false" data-i18n-aria-label="plugins.enable"></button>
-        <div id="pluginConfirm" class="plugin-confirm" hidden>
-          <p class="note bad" id="pluginConfirmText"></p>
-          <button type="button" class="btn primary" id="pluginConfirmYes" data-i18n="plugins.confirmYes"></button>
-          <button type="button" class="btn" id="pluginConfirmNo" data-i18n="common.cancel"></button>
-        </div>
         <button type="button" class="btn" id="pluginReenable" hidden data-i18n="plugins.reenable"></button>
-        <div id="pluginButtons" hidden></div>
+        <div id="pluginActions">
+          <p id="pluginActionMessage" class="note" role="status"></p>
+          <div id="pluginButtons" hidden></div>
+        </div>
         <section id="pluginNetwork" class="app-sub" hidden>
           <h4 data-i18n="plugins.networkTitle"></h4>
           <p class="note" data-i18n="plugins.networkNote"></p>
