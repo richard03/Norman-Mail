@@ -10,3 +10,4 @@ languages/_*
 google_client.json
 .coverage
 htmlcov/
+.DS_Store
