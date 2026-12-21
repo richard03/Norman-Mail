@@ -680,6 +680,12 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 .settings-list button[data-section="plugin"] { flex: none; }
 .settings-list button[data-section="plugin"] .label { white-space: normal; overflow-wrap: anywhere; }
 [data-panel="plugin"] { overflow-wrap: anywhere; }
+.plugin-header { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; }
+.plugin-header h4 { margin: 0 0 4px; }
+#pluginPermissionRequest { color: var(--muted); }
+#pluginPermissions, #pluginPreviousPermissions { margin: 0 0 10px; }
+#pluginPermissions:empty, #pluginPreviousPermissions:empty { display: none; }
+@media (max-width: 760px) { .plugin-header { grid-template-columns: 1fr; } }
 #pluginEnabled {
   display: inline-flex; gap: 9px; align-items: center; position: relative; margin: 4px 0 12px;
   padding: 0; background: none; border: 0; color: var(--text); cursor: pointer;
@@ -691,7 +697,7 @@ input[type="search"]::-webkit-search-cancel-button { display: none; }  /* místo
 #pluginEnabled[aria-checked="true"]::before { background: var(--accent); }
 #pluginEnabled[aria-checked="true"]::after { transform: translateX(16px); }
 #pluginEnabled:disabled { opacity: .55; cursor: default; }
-#pluginActionMessage:not(:empty) { margin-bottom: 8px; }
+#pluginStatus, #pluginActionMessage:not(:empty) { margin-bottom: 8px; }
 #pluginButtons { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 #pluginButtons[hidden] { display: none; }
 #pluginButtons form { flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding: 0; }

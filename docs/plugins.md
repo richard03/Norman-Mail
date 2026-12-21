@@ -79,7 +79,7 @@ V `events` uveďte jména požadovaných událostí. Hostitel předá jen pole d
 - `action` předá `id` tlačítka z `buttons`. Popisky mohou být text nebo slovník jazyků. `settings` je slovník polí, například `{"marker":{"label":"Marker","default":"X"}}`. Uložení vyvolá `plugin_settings_changed`. Textová nastavení jsou uložena otevřeně.
 - `accounts_changed` předá `action` a `account_id`, `settings_changed` předá `key`, `api_call` předá `method`, `path`, `status`, `sync_cycle` předá `full`.
 - `messages_stored` předá `account_id`, `folder`, `subject`, `sender`. `before_send` s právem čtení předá `subject`, `to`, `cc`, `bcc`, `account_email`.
-- `network_origin_changed` předá `origin` a `allowed`. Manifest může uvést pole `network_origins` s přesnými HTTPS originy bez cesty. Další origin si modul vyžádá operací `request_origin`.
+- `network_origin_changed` předá `origin` a `allowed`. Plugin uvádí adresy svých serverů v manifestu v poli `network_origins` jako přesné HTTPS originy bez cesty.
 
 ### Jednorázové vstupy akcí
 
@@ -93,7 +93,7 @@ Volitelný objekt `action_visibility` přepíná akce podle uloženého stavu pl
 
 - V `before_send` jsou dostupné `status`, `notify` a `set_header`. První dvě operace přijímají `text`. Hlavička vyžaduje `name` ve tvaru `X-Name` a `value`.
 - `load_state` vrátí objekt, `save_state` uloží objekt `value` atomicky (1 MiB). `set_secret` ukládá řetězec `value` pod `name`, `get_secret` ho vrací a `delete_secret` jej odstraní. Klíčenka je oddělená podle ID pluginu. Modul s právem `plugin.secrets` může číst vlastní tajné údaje. `random` vrací 32 náhodných bajtů v hexadecimálním zápisu.
-- `request_origin` přijme `url` a vrátí true pro už schválený origin, jinak požádá uživatele o schválení v detailu pluginu. Povolení platí pro celé schéma, hostitele a port.
+- `request_origin` přijme `url` a vrátí true pro už schválený origin. U ostatních originů zaznamená žádost o schválení a vrátí false. Pro běžnou konfiguraci serverů použijte `network_origins` v manifestu. Povolení platí pro celé schéma, hostitele a port.
 - `https` přijímá `method` (GET, POST), `url`, volitelně `headers` a textové `body`. Přesměrování jsou zakázána. Výsledek obsahuje HTTP `status` a textové `body` do 512 KiB. Při `download:true` uloží úspěšnou odpověď do jediného dočasného binárního bufferu události a vrátí `size`, `sha256` a `status`. Pro odeslání části bufferu zadejte místo `body` bajtový `offset` a `size`.
 - `export` a `import` vyžadují pole `sections` a `key` se jménem hodnoty v klíčence obsahující 32 bajtů v hexadecimálním zápisu. Export přijme volitelný kurzor `since` pro stejné skupiny, nahradí buffer šifrovaným balíkem a vrátí `cursor`, `size` a `sha256`. Import sloučí povolené skupiny z bufferu a vrátí počty `applied`, `unchanged`, `skipped`. Smazání složky vyžaduje také `folder_rules` a `bayes`.
 - Skupiny jsou `accounts`, `settings`, `user_folders`, `folder_rules`, `category_rules`, `spam_rules`, `todos`, `resolved`, `marks`, `snoozes` a `bayes`. Přenos účtů vynechává hesla a OAuth tokeny.

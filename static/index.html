@@ -549,31 +549,34 @@
       </div>
       <div data-panel="plugin">
         <h3><span id="pluginName"></span> <span id="pluginVersion" class="muted"></span></h3>
-        <p id="pluginMeta" class="note"></p>
-        <p id="pluginDescription" class="note plugin-description"></p>
-        <p id="pluginState" class="note"></p>
-        <p id="pluginError" class="note bad plugin-error" hidden></p>
-        <p id="pluginStatus" class="note" hidden></p>
-        <div id="pluginPreviousVersion" hidden>
-          <p class="note" data-i18n="plugins.previousVersion"></p>
-          <ul id="pluginPreviousPermissions"></ul>
+        <div class="plugin-header">
+          <div>
+            <p id="pluginMeta" class="note"></p>
+            <p id="pluginDescription" class="note plugin-description"></p>
+          </div>
+          <div>
+            <div id="pluginPermissionRequest">
+              <h4 data-i18n="plugins.permissions"></h4>
+              <p id="pluginPermissions"></p>
+              <p id="pluginPermissionsEmpty" class="note" data-i18n="plugins.permissionsEmpty"></p>
+            </div>
+            <div id="pluginPreviousVersion" hidden>
+              <p class="note" data-i18n="plugins.previousVersion"></p>
+              <p id="pluginPreviousPermissions"></p>
+            </div>
+          </div>
         </div>
-        <div id="pluginPermissionRequest">
-          <h4 data-i18n="plugins.permissions"></h4>
-          <ul id="pluginPermissions"></ul>
-          <p id="pluginPermissionsEmpty" class="note" data-i18n="plugins.permissionsEmpty"></p>
+        <div>
+          <p id="pluginState" class="note"></p>
+          <p id="pluginError" class="note bad plugin-error" hidden></p>
+          <button type="button" id="pluginEnabled" role="switch" aria-checked="false" data-i18n-aria-label="plugins.enable"></button>
+          <p id="pluginStatus" class="note" role="status" hidden></p>
+          <button type="button" class="btn" id="pluginReenable" hidden data-i18n="plugins.reenable"></button>
         </div>
-        <button type="button" id="pluginEnabled" role="switch" aria-checked="false" data-i18n-aria-label="plugins.enable"></button>
-        <button type="button" class="btn" id="pluginReenable" hidden data-i18n="plugins.reenable"></button>
         <div id="pluginActions">
           <p id="pluginActionMessage" class="note" role="status"></p>
           <div id="pluginButtons" hidden></div>
         </div>
-        <section id="pluginNetwork" class="app-sub" hidden>
-          <h4 data-i18n="plugins.networkTitle"></h4>
-          <p class="note" data-i18n="plugins.networkNote"></p>
-          <ul id="pluginNetworkOrigins"></ul>
-        </section>
         <form id="pluginSettingsForm" hidden>
           <div id="pluginSettingsFields"></div>
           <button type="submit" class="btn" data-i18n="common.save"></button>

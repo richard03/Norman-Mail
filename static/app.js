@@ -3590,42 +3590,20 @@ function renderPluginSettings(p) {
   }));
 }
 
-function renderPluginNetwork(p) {
-  const section = $('#pluginNetwork');
-  const allowed = p.permissions.includes('server.sync');
-  section.hidden = !allowed;
-  if (!allowed) return;
-  const list = $('#pluginNetworkOrigins');
-  const manifestOrigins = new Set(p.manifest_network_origins || []);
-  list.replaceChildren(...[...(p.network_origins || []), ...(p.pending_network_origins || [])].map(origin => {
-    const pending = p.pending_network_origins?.includes(origin);
-    const item = document.createElement('li');
-    const label = document.createElement('span');
-    label.textContent = origin;
-    const revoke = document.createElement('button');
-    revoke.type = 'button';
-    revoke.className = 'btn';
-    revoke.textContent = t(pending ? 'plugins.networkApprove' : 'plugins.networkRevoke');
-    revoke.dataset.approve = String(Boolean(pending));
-    revoke.dataset.origin = origin;
-    revoke.disabled = !p.running || p.state === 'changed' || pluginUpdating || manifestOrigins.has(origin);
-    if (manifestOrigins.has(origin)) revoke.title = t('plugins.networkManifest');
-    item.append(label, ' ', revoke);
-    return item;
-  }));
+function renderPluginPermissions(selector, scopes) {
+  $(selector).textContent = scopes.map(scope => t('plugins.permission.' + scope)).join(', ');
 }
 
-function renderPluginPermissions(selector, scopes) {
-  $(selector).replaceChildren(...scopes.map(scope => {
-    const item = document.createElement('li');
-    item.textContent = t(`plugins.permission.${scope}`);
-    return item;
-  }));
+function renderPluginError(error) {
+  const note = $('#pluginError');
+  note.hidden = !error;
+  note.textContent = error ? t('plugins.error', { error }) : '';
 }
 
 function renderPluginStatus(status) {
-  $('#pluginStatus').hidden = !status;
-  $('#pluginStatus').textContent = status || '';
+  const note = $('#pluginStatus');
+  note.hidden = !status;
+  if (note.textContent !== (status || '')) note.textContent = status || '';
 }
 
 async function pollPluginStatus(request, id) {
@@ -3634,10 +3612,10 @@ async function pollPluginStatus(request, id) {
     const statuses = await api('/api/plugins/status?details=1');
     if (request !== pluginRequest) return;
     const live = Object.prototype.hasOwnProperty.call(statuses, id) ? statuses[id] : null;
-    renderPluginStatus(live?.error || live?.status);
     const plugin = pluginById(id);
     const current = live?.approval === plugin?.approval ? live : null;
-    const pending = current?.pending_network_origins || [];
+    renderPluginStatus(live?.status);
+    if (current) renderPluginError(current.error);
     if (plugin && !pluginUpdating) {
       const buttons = current?.buttons || [];
       const message = current?.action_message || '';
@@ -3646,10 +3624,6 @@ async function pollPluginStatus(request, id) {
         plugin.action_message = message;
         renderPluginActions(plugin);
       }
-    }
-    if (plugin && !pluginUpdating && JSON.stringify(pending) !== JSON.stringify(plugin.pending_network_origins)) {
-      plugin.pending_network_origins = pending;
-      renderPluginNetwork(plugin);
     }
   } catch {
     if (request !== pluginRequest) return;
@@ -3690,11 +3664,10 @@ function renderPlugin(p) {
   }
   $('#pluginDescription').textContent = p.description || '—';
   const state = $('#pluginState');
-  state.textContent = t(`plugins.state.${p.state}`);
-  state.hidden = ['disabled'].includes(p.state);
+  state.hidden = p.state === 'loaded' || p.state === 'disabled';
+  state.textContent = state.hidden ? '' : t('plugins.state.' + p.state);
   state.className = 'note' + (PLUGIN_DOT[p.state] === 'bad' ? ' bad' : '');
-  $('#pluginError').hidden = !p.error;
-  $('#pluginError').textContent = p.error ? t('plugins.error', { error: p.error }) : '';
+  renderPluginError(p.error);
   renderPluginStatus(p.status);
 
   $('#pluginPermissionRequest').hidden = !p.approval;
@@ -3710,7 +3683,6 @@ function renderPlugin(p) {
   $('#pluginReenable').disabled = pluginUpdating;
   renderPluginActions(p);
   renderPluginSettings(p);
-  renderPluginNetwork(p);
 }
 
 function renderPluginActions(p) {
@@ -3787,21 +3759,6 @@ $('#pluginSettingsForm').addEventListener('submit', async e => {
     await api('/api/plugins/' + enc(p.id) + '/settings', { method: 'PUT', body: { approval: p.approval, values } });
   } catch (err) { toast(err.message, true); }
   finally { submit.disabled = false; }
-});
-$('#pluginNetworkOrigins').addEventListener('click', async e => {
-  const button = e.target.closest('button[data-origin]');
-  const p = pluginById(settingsPlugin);
-  if (!button || !p?.running || !p.approval || pluginUpdating) return;
-  pluginUpdating = true;
-  try {
-    await api('/api/plugins/' + enc(p.id) + '/network-origin', {
-      method: 'PUT', body: { approval: p.approval, url: button.dataset.origin, allowed: button.dataset.approve === 'true' },
-    });
-  } catch (err) { toast(err.message, true); }
-  finally {
-    pluginUpdating = false;
-    if (settingsGroup === 'plugins' && $('#settingsDialog').open) renderPlugins();
-  }
 });
 $('#pluginsOpenFolder').addEventListener('click', async () => {
   try { await api('/api/plugins/folder', { method: 'POST' }); } catch (err) { toast(err.message, true); }
