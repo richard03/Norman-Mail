@@ -80,6 +80,51 @@ class PluginTest(unittest.TestCase):
         return self.client.put(f"/api/plugins/{plugin_id}", headers={"X-Mailer": "1"},
                                json={"enabled": enabled, "approval": approval})
 
+    def test_action_dialog_is_delivered_once_to_its_request(self):
+        items = [{"type": "text", "text": {"en": "Instructions"}},
+                 {"type": "code", "text": "ABCDE-FGHJK"},
+                 {"type": "separator"},
+                 {"type": "text_field", "label": "Address", "value": "https://example.test"}]
+        operation = {"op": "dialog", "title": {"en": "Result"}, "items": items}
+        digest = self.plugin(operation=operation, events=["action"], buttons={"run": "Run"},
+                             action_inputs={"run": {"address": {"type": "text", "label": "Address"},
+                                                    "secret": "Secret"}})
+        self.assertEqual(self.update(digest).status_code, 200)
+        self.assertEqual(self.info()["buttons"][0]["inputs"], [
+            {"id": "address", "label": "Address", "type": "text"}, {"id": "secret", "label": "Secret"},
+        ])
+        response = self.client.post("/api/plugins/test/action", headers={"X-Mailer": "1"},
+                                    json={"id": "run", "approval": digest,
+                                          "values": {"address": "example.test", "secret": "value"}})
+        self.assertEqual(response.status_code, 200)
+        action_id = response.json["action_id"]
+        endpoint = "/api/plugins/status?details=1"
+        self.wait_for(lambda: action_id in self.client.get(endpoint).json["test"]["action_results"])
+        self.assertNotIn("dialog", self.client.get(endpoint).json["test"]["action_results"][action_id])
+        self.assertNotIn("ABCDE-FGHJK", self.client.get(endpoint + "&action_id=other").get_data(as_text=True))
+        response = self.client.get(endpoint + "&action_id=" + action_id)
+        self.assertTrue(response.cache_control.no_store)
+        result = response.json["test"]["action_results"][action_id]
+        self.assertEqual(result["dialog"], {"title": "Result",
+                                            "items": [{"type": "text", "text": "Instructions"}, *items[1:]]})
+        self.assertNotIn("dialog", self.client.get(endpoint + "&action_id=" + action_id)
+                         .json["test"]["action_results"][action_id])
+
+    def test_dialog_requires_a_user_action_and_valid_items(self):
+        digest = self.plugin(events=["action"], buttons={"run": "Run"})
+        self.assertEqual(self.update(digest).status_code, 200)
+        plugin = plugins._active["test"]
+        request = {"op": "dialog", "title": "Result", "items": [{"type": "separator"}]}
+        self.assertFalse(plugins.Invocation(plugin, None)(request)["ok"])
+        interactive = plugins.Invocation(plugin, None, interactive=True)
+        for item in ({"type": "html", "text": "<script>"},
+                     {"type": "separator", "text": "extra"},
+                     {"type": "text_field", "label": "Missing value"}):
+            with self.subTest(item=item):
+                self.assertFalse(interactive(dict(request, items=[item]))["ok"])
+        self.assertTrue(interactive(request)["ok"])
+        self.assertFalse(interactive(request)["ok"])
+
     def test_enable_and_revoke_while_app_is_running(self):
         digest = self.plugin(permissions=[], events=["ready", "shutdown"])
         self.assertEqual(self.info()["permissions"], [])

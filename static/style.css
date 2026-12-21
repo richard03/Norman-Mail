@@ -570,6 +570,10 @@ dialog label.option input { width: 16px; height: 16px; padding: 0; margin: 0; ac
 }
 .list-footer[hidden] { display: none; }
 dialog.confirm { width: min(480px, calc(100vw - 32px)); }
+#pluginDialogItems { display: grid; gap: 12px; overflow-wrap: anywhere; }
+#pluginDialogItems p { margin: 0; }
+#pluginDialogItems code { font-size: 1.2em; font-weight: 600; }
+#pluginDialogItems hr { width: 100%; margin: 0; border: 0; border-top: 1px solid var(--border); }
 /* Pravidlo Nedůležitých / Notifikací: větší mezery mezi poli, pod polem jeho nápověda / volba */
 dialog.category-rule-dialog form { gap: 18px; }
 dialog.category-rule-dialog .dialog-actions { margin-top: 4px; }

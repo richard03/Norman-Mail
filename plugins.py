@@ -357,6 +357,32 @@ def _localize(value, lang):
     return value or ""
 
 
+def _dialog(request):
+    _require(request.keys() == {"op", "title", "items"}, "invalid dialog")
+    _local_text(request["title"], "dialog title")
+    items = request["items"]
+    _require(isinstance(items, list) and 1 <= len(items) <= 12, "invalid dialog items")
+    for item in items:
+        _require(isinstance(item, dict), "invalid dialog item")
+        kind = item.get("type")
+        if kind == "separator":
+            _require(item.keys() == {"type"}, "invalid dialog separator")
+        elif kind == "text_field":
+            _require(item.keys() == {"type", "label", "value"}, "invalid dialog text field")
+            _local_text(item["label"], "dialog field label")
+            _text(item["value"], "dialog field value", empty=True)
+        else:
+            _require(kind in ("text", "code") and item.keys() == {"type", "text"}, "invalid dialog text")
+            _local_text(item["text"], "dialog text")
+    return {"title": request["title"], "items": items}
+
+
+def _dialog_details(dialog, lang):
+    return {"title": _localize(dialog["title"], lang),
+            "items": [{key: _localize(value, lang) if key in ("label", "text") else value
+                       for key, value in item.items()} for item in dialog["items"]]}
+
+
 def _version_tuple(value):
     parts = tuple(int(part) for part in value.split("."))
     return parts + (0,) * (4 - len(parts))
@@ -459,8 +485,13 @@ class Plugin:
         _require(isinstance(inputs, dict) and inputs.keys() <= buttons.keys(), "invalid action inputs")
         for fields in inputs.values():
             _require(isinstance(fields, dict) and 1 <= len(fields) <= 4, "invalid action fields")
-            for key, label in fields.items():
+            for key, field in fields.items():
                 _require(ID_RE.fullmatch(key), "invalid action field id")
+                label = field
+                if isinstance(field, dict) and ("type" in field or "label" in field):
+                    _require(field.keys() == {"type", "label"} and field["type"] in ("text", "password"),
+                             "invalid action field")
+                    label = field["label"]
                 _local_text(label, "action field label")
         visibility = m.get("action_visibility")
         if "action_visibility" in m:
@@ -502,8 +533,10 @@ class Plugin:
     def action_details(self, lang):
         return {
             "buttons": [{"id": name, "label": _localize(self.buttons[name], lang),
-                         "inputs": [{"id": key, "label": _localize(label, lang)}
-                                    for key, label in self.action_inputs.get(name, {}).items()]}
+                         "inputs": [{"id": key, "label": _localize(field["label"], lang), "type": field["type"]}
+                                    if isinstance(field, dict) and "type" in field
+                                    else {"id": key, "label": _localize(field, lang)}
+                                    for key, field in self.action_inputs.get(name, {}).items()]}
                         for name in self.visible_actions()],
             "action_message": _localize(self.action_visibility.get("when_set_message"), lang)
                               if self.action_state_set else "",
@@ -557,12 +590,14 @@ def _settings(plugin, state):
 class Invocation:
     """One event, one temporary binary buffer. No Python objects cross the ABI."""
 
-    def __init__(self, plugin, message):
+    def __init__(self, plugin, message, *, interactive=False):
         self.plugin = plugin
         self.host = HostCapabilities(plugin)
         self.message = message
         self.headers = {}
         self.action_error = None
+        self.interactive = interactive
+        self.dialog = None
         self.blob = None
         self.io_left = 128 << 20
         self.deadline = time.monotonic() + 60
@@ -605,6 +640,10 @@ class Invocation:
             return
 
         _require(self.message is None, "blocking operation in before_send")
+        if op == "dialog":
+            _require(self.interactive and self.dialog is None, "dialog requires a user action")
+            self.dialog = _dialog(req)
+            return
         if op == "load_state":
             return self.host.load_state()
         if op == "save_state":
@@ -688,7 +727,7 @@ def _invoke(plugin, event, data, message=None):
     if scope and scope not in plugin.scopes:
         return
     visible = {k: data[k] for k, perm in fields.items() if k in data and (not perm or perm in plugin.scopes)}
-    invocation = Invocation(plugin, message)
+    invocation = Invocation(plugin, message, interactive=event == "action" and "_action_id" in data)
     try:
         invocation.host._plugin()
         wasm_runtime.run(plugin.module, {"event": event, "data": visible, "settings": dict(plugin.settings)},
@@ -700,7 +739,10 @@ def _invoke(plugin, event, data, message=None):
                 message.replace_header(header, value)
             else:
                 message[header] = value
-        return invocation.action_error
+        result = {"error": invocation.action_error, "failed": False}
+        if invocation.dialog is not None and not invocation.action_error:
+            result["dialog"] = invocation.dialog
+        return result
     except Exception:
         if plugin.stopped and event != "shutdown":
             return
@@ -724,10 +766,10 @@ def _worker(plugin):
                 event, data = plugin.queue.popleft()
         action_id = data.get("_action_id") if event == "action" else None
         try:
-            error = _invoke(plugin, event, data)
+            result = _invoke(plugin, event, data)
             if action_id:
                 with _lock:
-                    plugin.action_results[action_id] = {"error": error, "failed": bool(plugin.error)}
+                    plugin.action_results[action_id] = result or {"error": None, "failed": bool(plugin.error)}
                     if len(plugin.action_results) > 128:
                         del plugin.action_results[next(iter(plugin.action_results))]
         finally:
@@ -913,13 +955,20 @@ def statuses():
         return {pid: plugin.status for pid, plugin in _active.items() if plugin.status}
 
 
-def status_details(lang=None):
+def status_details(lang=None, action_id=None):
     with _lock:
-        return {pid: {"status": plugin.status, "error": plugin.error, "approval": plugin.digest,
-                      "pending_network_origins": sorted(plugin.pending_origins),
-                      "action_results": dict(plugin.action_results),
-                      **plugin.action_details(lang)}
-                for pid, plugin in _active.items()}
+        details = {}
+        for pid, plugin in _active.items():
+            results = {}
+            for key, result in plugin.action_results.items():
+                public = {"error": result["error"], "failed": result["failed"]}
+                if key == action_id and "dialog" in result:
+                    public["dialog"] = _dialog_details(result.pop("dialog"), lang)
+                results[key] = public
+            details[pid] = {"status": plugin.status, "error": plugin.error, "approval": plugin.digest,
+                            "pending_network_origins": sorted(plugin.pending_origins), "action_results": results,
+                            **plugin.action_details(lang)}
+        return details
 
 
 def action(plugin_id, approval, name, values=None):

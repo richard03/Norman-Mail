@@ -83,7 +83,26 @@ V `events` uveďte jména požadovaných událostí. Hostitel předá jen pole d
 
 ### Jednorázové vstupy akcí
 
-Volitelný objekt `action_inputs` určuje pole pro konkrétní tlačítko. Například `{"connect":{"code":{"cs":"Párovací kód","en":"Pairing code"}}}` přidá k tlačítku `connect` maskované pole. Každá akce může mít až čtyři povinné hodnoty, každou nejvýše 256 znaků. Aplikace po odeslání formulář vyčistí a zpřístupní hodnoty jen v `data.values` odpovídající události `action`. Hodnoty se nepřidávají k nastavení ani k odpovědi rozhraní. Čekající vstup po 60 sekundách vyprší. Modul zodpovídá za to, kam hodnoty odešle a zda je použije při dalších operacích.
+Volitelný objekt `action_inputs` určuje pole pro konkrétní tlačítko. Například `{"connect":{"code":{"cs":"Párovací kód","en":"Pairing code"}}}` přidá k tlačítku `connect` maskované pole. Pole lze popsat také objektem `{"type":"text","label":"Název"}` pro obyčejné editovatelné pole nebo zadat `"type":"password"` pro maskované pole. `label` může být slovník překladů. Každá akce může mít až čtyři povinné hodnoty, každou nejvýše 256 znaků. Aplikace po odeslání formulář vyčistí a zpřístupní hodnoty jen v `data.values` odpovídající události `action`. Hodnoty se nepřidávají k nastavení ani k odpovědi rozhraní. Čekající vstup po 60 sekundách vyprší. Modul zodpovídá za to, kam hodnoty odešle a zda je použije při dalších operacích.
+
+### Dialog po akci
+
+V reakci na kliknutí může plugin odeslat jednu operaci `dialog`. Po úspěšném dokončení akce aplikace zobrazí název pluginu, dodaný obsah a tlačítko **Zavřít**. Dialog nemá vlastní HTML, skripty ani zpracování při zavření.
+
+```json
+{
+  "op": "dialog",
+  "title": {"cs": "Výsledek", "en": "Result"},
+  "items": [
+    {"type": "text", "text": "Operace dokončena."},
+    {"type": "code", "text": "ABCDE-FGHJK"},
+    {"type": "separator"},
+    {"type": "text_field", "label": "Adresa serveru", "value": "https://example.cz"}
+  ]
+}
+```
+
+`items` obsahuje 1 až 12 prvků. `text` zobrazí odstavec, `code` zvýrazní krátkou hodnotu, `separator` vytvoří vodorovný oddělovač a `text_field` zobrazí pole s hodnotou určenou ke čtení a kopírování. Nadpis, popisky a texty mohou mít překlady. Pro editovatelný vstup použijte `action_inputs`.
 
 ### Viditelnost akcí
 

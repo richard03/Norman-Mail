@@ -3561,10 +3561,13 @@ let pluginsInfo = null, settingsPlugin = null, pluginTimer = null, pluginRequest
 let pluginUpdating = false, pluginSettingsKey = null;
 const PLUGIN_DOT = { loaded: 'ok', changed: 'wait', invalid: 'bad', incompatible: 'bad', legacy: 'bad' };
 const pluginById = id => pluginsInfo?.plugins.find(p => p.id === id);
+const pluginDialog = $('#pluginDialog');
+let pluginDialogReturnFocus = null;
 
 function closePluginPage() {
   pluginRequest++;
   clearTimeout(pluginTimer);
+  if (pluginDialog.open) pluginDialog.close();
   pluginSettingsKey = null;
   $('#pluginSettingsFields').replaceChildren();
   $('#pluginActionMessage').textContent = '';
@@ -3604,10 +3607,52 @@ function renderPluginStatus(status) {
   if (note.textContent !== (status || '')) note.textContent = status || '';
 }
 
+function showPluginDialog(plugin, dialog, actionName) {
+  $('#pluginDialogSource').textContent = plugin.name;
+  $('#pluginDialogTitle').textContent = dialog.title;
+  $('#pluginDialogItems').replaceChildren(...dialog.items.map(item => {
+    if (item.type === 'separator') return document.createElement('hr');
+    if (item.type === 'text_field') {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.readOnly = true;
+      input.value = item.value;
+      label.append(item.label, input);
+      return label;
+    }
+    const paragraph = document.createElement('p');
+    if (item.type === 'code') {
+      const code = document.createElement('code');
+      code.textContent = item.text;
+      paragraph.append(code);
+    } else {
+      paragraph.textContent = item.text;
+    }
+    return paragraph;
+  }));
+  pluginDialogReturnFocus = () => {
+    if (settingsPlugin === plugin.id) $(
+      '#pluginButtons button[data-plugin-action="' + actionName + '"]',
+    )?.focus();
+  };
+  pluginDialog.showModal();
+}
+
+pluginDialog.addEventListener('close', () => {
+  $('#pluginDialogTitle').textContent = '';
+  $('#pluginDialogSource').textContent = '';
+  $('#pluginDialogItems').replaceChildren();
+  pluginDialogReturnFocus?.();
+  pluginDialogReturnFocus = null;
+});
+
 async function pollPluginStatus(request, id) {
   if (request !== pluginRequest) return;
+  const pending = pluginById(id)?.pendingAction;
+  const query = pending?.id ? '&action_id=' + enc(pending.id) : '';
   try {
-    const statuses = await api('/api/plugins/status?details=1');
+    const statuses = await api('/api/plugins/status?details=1' + query);
     if (request !== pluginRequest) return;
     const live = Object.prototype.hasOwnProperty.call(statuses, id) ? statuses[id] : null;
     const plugin = pluginById(id);
@@ -3617,12 +3662,12 @@ async function pollPluginStatus(request, id) {
     if (plugin && !pluginUpdating) {
       const buttons = current?.buttons || [];
       const message = current?.action_message || '';
-      const actionId = plugin.pendingAction?.id;
-      const result = actionId ? current?.action_results?.[actionId] : null;
-      if (result || (plugin.pendingAction && !current)) {
+      const result = pending?.id ? current?.action_results?.[pending.id] : null;
+      if (pending && pending === plugin.pendingAction && (result || !current)) {
         plugin.pendingAction = null;
         plugin.actionError = result?.error || ((!result || result.failed) ? t('plugins.actionFailed') : '');
         renderPluginActionFeedback(plugin);
+        if (result?.dialog) showPluginDialog(plugin, result.dialog, pending.name);
       }
       if (message !== plugin.action_message || JSON.stringify(buttons) !== JSON.stringify(plugin.buttons)) {
         plugin.buttons = buttons;
@@ -3630,7 +3675,7 @@ async function pollPluginStatus(request, id) {
         renderPluginActions(plugin);
       }
       const origins = current?.pending_network_origins || [];
-      if (origins.length && !$('#confirmDialog').open) {
+      if (origins.length && !$('#confirmDialog').open && !pluginDialog.open) {
         await confirmPluginOrigins(plugin, origins);
       }
     }
@@ -3771,12 +3816,13 @@ function renderPluginActions(p) {
     button.type = 'submit';
     button.className = 'btn';
     button.textContent = action.label;
+    button.dataset.pluginAction = action.id;
     const form = document.createElement('form');
     form.autocomplete = 'off';
     for (const field of action.inputs || []) {
       const label = document.createElement('label');
       const input = document.createElement('input');
-      input.type = 'password';
+      input.type = field.type === 'text' ? 'text' : 'password';
       input.name = field.id;
       input.autocomplete = 'off';
       input.maxLength = 256;
@@ -3786,7 +3832,7 @@ function renderPluginActions(p) {
       label.textContent = field.label;
       const wrapper = document.createElement('div');
       wrapper.className = 'plugin-code-field';
-      wrapper.append(label, passwordControl(input, form));
+      wrapper.append(label, input.type === 'password' ? passwordControl(input, form) : input);
       form.append(wrapper);
     }
     form.append(button);
@@ -3795,7 +3841,7 @@ function renderPluginActions(p) {
       if (p.pendingAction) return;
       const values = Object.fromEntries(new FormData(form));
       form.reset();
-      const pending = {};
+      const pending = { name: action.id };
       p.pendingAction = pending;
       p.actionError = '';
       renderPluginActionFeedback(p);
