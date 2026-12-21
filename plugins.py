@@ -375,6 +375,7 @@ class Plugin:
         self.settings = {}
         self.network_origins = frozenset()
         self.pending_origins = set()
+        self.action_results = {}
         self.module = None
         self.events = frozenset()
         self.buttons = {}
@@ -561,6 +562,7 @@ class Invocation:
         self.host = HostCapabilities(plugin)
         self.message = message
         self.headers = {}
+        self.action_error = None
         self.blob = None
         self.io_left = 128 << 20
         self.deadline = time.monotonic() + 60
@@ -594,7 +596,10 @@ class Invocation:
                 return
             _text(req["text"], "text")
             if op == "status":
-                self.plugin.status = req["text"]
+                if req.get("error") is True:
+                    self.action_error = req["text"]
+                else:
+                    self.plugin.status = req["text"]
             else:
                 _app.syncer.notice(req["text"], level="info")
             return
@@ -695,6 +700,7 @@ def _invoke(plugin, event, data, message=None):
                 message.replace_header(header, value)
             else:
                 message[header] = value
+        return invocation.action_error
     except Exception:
         if plugin.stopped and event != "shutdown":
             return
@@ -716,8 +722,14 @@ def _worker(plugin):
                 event, data = "timer", {}
             else:
                 event, data = plugin.queue.popleft()
+        action_id = data.get("_action_id") if event == "action" else None
         try:
-            _invoke(plugin, event, data)
+            error = _invoke(plugin, event, data)
+            if action_id:
+                with _lock:
+                    plugin.action_results[action_id] = {"error": error, "failed": bool(plugin.error)}
+                    if len(plugin.action_results) > 128:
+                        del plugin.action_results[next(iter(plugin.action_results))]
         finally:
             if event == "action":
                 data.clear()
@@ -732,6 +744,7 @@ def _enqueue(plugin, event, **data):
             return
         plugin.queue.append((event, data))
         plugin.condition.notify()
+        return True
 
 
 def _stop(plugin):
@@ -904,6 +917,7 @@ def status_details(lang=None):
     with _lock:
         return {pid: {"status": plugin.status, "error": plugin.error, "approval": plugin.digest,
                       "pending_network_origins": sorted(plugin.pending_origins),
+                      "action_results": dict(plugin.action_results),
                       **plugin.action_details(lang)}
                 for pid, plugin in _active.items()}
 
@@ -918,8 +932,11 @@ def action(plugin_id, approval, name, values=None):
         _require(isinstance(values, dict) and values.keys() == fields.keys(), "invalid action input")
         for value in values.values():
             _text(value, "action input")
-        _require(not _closing and len(plugin.queue) < 128, "action unavailable")
-        _enqueue(plugin, "action", id=name, values=dict(values), _expires=time.monotonic() + 60)
+        _require(not _closing and "action" in plugin.events, "action unavailable")
+        action_id = secrets.token_hex(16)
+        _require(_enqueue(plugin, "action", id=name, values=dict(values),
+                          _expires=time.monotonic() + 60, _action_id=action_id), "action unavailable")
+        return action_id
 
 
 def _approved_origins(plugin, state):

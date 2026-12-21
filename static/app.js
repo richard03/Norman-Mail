@@ -3570,6 +3570,8 @@ function closePluginPage() {
   $('#pluginActionMessage').textContent = '';
   $('#pluginButtons').replaceChildren();
   $('#pluginButtons').hidden = true;
+  $('#pluginActionProgress').hidden = true;
+  $('#pluginActionError').hidden = true;
 }
 
 function renderPluginSettings(p) {
@@ -3588,10 +3590,6 @@ function renderPluginSettings(p) {
     label.append(field.label, input);
     return label;
   }));
-}
-
-function renderPluginPermissions(selector, scopes) {
-  $(selector).textContent = scopes.map(scope => t('plugins.permission.' + scope)).join(', ');
 }
 
 function renderPluginError(error) {
@@ -3619,16 +3617,30 @@ async function pollPluginStatus(request, id) {
     if (plugin && !pluginUpdating) {
       const buttons = current?.buttons || [];
       const message = current?.action_message || '';
+      const actionId = plugin.pendingAction?.id;
+      const result = actionId ? current?.action_results?.[actionId] : null;
+      if (result || (plugin.pendingAction && !current)) {
+        plugin.pendingAction = null;
+        plugin.actionError = result?.error || ((!result || result.failed) ? t('plugins.actionFailed') : '');
+        renderPluginActionFeedback(plugin);
+      }
       if (message !== plugin.action_message || JSON.stringify(buttons) !== JSON.stringify(plugin.buttons)) {
         plugin.buttons = buttons;
         plugin.action_message = message;
         renderPluginActions(plugin);
       }
+      const origins = current?.pending_network_origins || [];
+      if (origins.length && !$('#confirmDialog').open) {
+        await confirmPluginOrigins(plugin, origins);
+      }
     }
   } catch {
     if (request !== pluginRequest) return;
   }
-  pluginTimer = setTimeout(() => pollPluginStatus(request, id), 3000);
+  if (request === pluginRequest) {
+    const delay = pluginById(id)?.pendingAction ? 400 : 3000;
+    pluginTimer = setTimeout(() => pollPluginStatus(request, id), delay);
+  }
 }
 
 async function renderPlugins() {
@@ -3670,11 +3682,6 @@ function renderPlugin(p) {
   renderPluginError(p.error);
   renderPluginStatus(p.status);
 
-  $('#pluginPermissionRequest').hidden = !p.approval;
-  renderPluginPermissions('#pluginPermissions', p.permissions);
-  $('#pluginPermissionsEmpty').hidden = p.permissions.length > 0;
-  $('#pluginPreviousVersion').hidden = p.previous_permissions === null;
-  renderPluginPermissions('#pluginPreviousPermissions', p.previous_permissions || []);
   const toggle = $('#pluginEnabled');
   toggle.setAttribute('aria-checked', String(p.enabled || p.running));
   toggle.textContent = t(p.enabled || p.running ? 'plugins.on' : 'plugins.off');
@@ -3685,10 +3692,80 @@ function renderPlugin(p) {
   renderPluginSettings(p);
 }
 
+function confirmPluginPermissions(permissions, origins, ok) {
+  return confirmDialog({
+    title: t('plugins.permissions'),
+    lines: [
+      ...permissions.map(scope => t('plugins.permission.' + scope)),
+      ...origins.map(origin => t('plugins.allowOrigin', { origin })),
+    ],
+    ok,
+    cancel: t('plugins.denyPermissions'),
+    danger: false,
+  });
+}
+
+async function confirmPluginOrigins(plugin, origins) {
+  const allowed = await confirmPluginPermissions([], origins, t('plugins.allowPermissions'));
+  try {
+    for (const url of origins) {
+      await api('/api/plugins/' + enc(plugin.id) + '/network-origin', {
+        method: 'PUT', body: { approval: plugin.approval, url, allowed },
+      });
+    }
+  } catch (err) { toast(err.message, true); }
+}
+
+function passwordControl(input, form = input.form) {
+  const group = document.createElement('span');
+  group.className = 'password-control';
+  const reveal = document.createElement('button');
+  reveal.type = 'button';
+  reveal.className = 'btn';
+  reveal.innerHTML = '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/><path d="m3 3 18 18"/></svg>';
+  const slash = reveal.querySelector('path:last-child');
+  const setVisibility = show => {
+    input.type = show ? 'text' : 'password';
+    reveal.dataset.i18nTitle = show ? 'common.hidePassword' : 'common.showPassword';
+    reveal.dataset.i18nAriaLabel = reveal.dataset.i18nTitle;
+    reveal.title = t(reveal.dataset.i18nTitle);
+    reveal.setAttribute('aria-label', reveal.title);
+    slash.style.display = show ? '' : 'none';
+  };
+  setVisibility(false);
+  reveal.addEventListener('click', () => setVisibility(input.type === 'password'));
+  form?.addEventListener('reset', () => setVisibility(false));
+  group.append(input, reveal);
+  return group;
+}
+
+for (const input of document.querySelectorAll('input[type="password"]')) {
+  const label = input.closest('label');
+  if (!label) continue;
+  const wrapper = document.createElement('div');
+  wrapper.id = label.id;
+  label.removeAttribute('id');
+  input.id ||= 'account-password';
+  label.htmlFor = input.id;
+  const group = passwordControl(input);
+  label.replaceWith(wrapper);
+  wrapper.append(label, group);
+}
+
+function renderPluginActionFeedback(plugin) {
+  $('#pluginButtons').hidden = Boolean(plugin.pendingAction) || !plugin.buttons.length;
+  const progress = $('#pluginActionProgress');
+  progress.hidden = !plugin.pendingAction;
+  progress.textContent = plugin.pendingAction ? t('plugins.actionProgress') : '';
+  const error = $('#pluginActionError');
+  error.hidden = !plugin.actionError;
+  error.textContent = plugin.actionError || '';
+}
+
 function renderPluginActions(p) {
   $('#pluginActionMessage').textContent = p.action_message || '';
   const buttons = $('#pluginButtons');
-  buttons.hidden = !p.buttons.length;
+  renderPluginActionFeedback(p);
   buttons.replaceChildren(...p.buttons.map(action => {
     const button = document.createElement('button');
     button.type = 'submit';
@@ -3704,34 +3781,53 @@ function renderPluginActions(p) {
       input.autocomplete = 'off';
       input.maxLength = 256;
       input.required = true;
-      label.append(field.label, input);
-      form.append(label);
+      input.id = 'plugin-input-' + action.id + '-' + field.id;
+      label.htmlFor = input.id;
+      label.textContent = field.label;
+      const wrapper = document.createElement('div');
+      wrapper.className = 'plugin-code-field';
+      wrapper.append(label, passwordControl(input, form));
+      form.append(wrapper);
     }
     form.append(button);
     form.addEventListener('submit', async event => {
       event.preventDefault();
-      if (button.disabled) return;
+      if (p.pendingAction) return;
       const values = Object.fromEntries(new FormData(form));
       form.reset();
-      button.disabled = true;
+      const pending = {};
+      p.pendingAction = pending;
+      p.actionError = '';
+      renderPluginActionFeedback(p);
       try {
-        await api('/api/plugins/' + enc(p.id) + '/action', {
+        const reply = await api('/api/plugins/' + enc(p.id) + '/action', {
           method: 'POST', body: { approval: p.approval, id: action.id, values },
         });
-      } catch (err) { toast(err.message, true); }
-      finally { button.disabled = false; }
+        pending.id = reply.action_id;
+        if (!pending.id) throw new Error(t('plugins.actionFailed'));
+      } catch (err) {
+        if (p.pendingAction !== pending) return;
+        p.pendingAction = null;
+        p.actionError = err.message;
+        if (pluginById(p.id) === p && settingsPlugin === p.id) renderPluginActionFeedback(p);
+      }
     });
     return form;
   }));
 }
 
-async function setPluginEnabled(id, enabled, approval) {
-  if (pluginUpdating || !id) return;
+async function setPluginEnabled(plugin, enabled) {
+  if (pluginUpdating) return;
   pluginUpdating = true;
   $('#pluginEnabled').disabled = true;
   $('#pluginReenable').disabled = true;
   try {
-    await api('/api/plugins/' + enc(id), { method: 'PUT', body: { enabled, approval } });
+    if (enabled && !await confirmPluginPermissions(
+      plugin.permissions, plugin.network_origins, t('plugins.allowAndEnable'),
+    )) return;
+    await api('/api/plugins/' + enc(plugin.id), {
+      method: 'PUT', body: { enabled, approval: plugin.approval },
+    });
   } catch (err) { toast(err.message, true); }
   finally {
     pluginUpdating = false;
@@ -3741,12 +3837,12 @@ async function setPluginEnabled(id, enabled, approval) {
 
 $('#pluginEnabled').addEventListener('click', () => {
   const p = pluginById(settingsPlugin);
-  if (p?.enabled || p?.running) return setPluginEnabled(p.id, false);
-  if (p?.approval) return setPluginEnabled(p.id, true, p.approval);
+  if (p?.enabled || p?.running) return setPluginEnabled(p, false);
+  if (p?.approval) return setPluginEnabled(p, true);
 });
 $('#pluginReenable').addEventListener('click', () => {
   const p = pluginById(settingsPlugin);
-  if (p?.state === 'changed' && p.approval) return setPluginEnabled(p.id, true, p.approval);
+  if (p?.state === 'changed' && p.approval) return setPluginEnabled(p, true);
 });
 $('#pluginSettingsForm').addEventListener('submit', async e => {
   e.preventDefault();
